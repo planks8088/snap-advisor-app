@@ -31,10 +31,15 @@ def _quick_value(name):
 
 def optimise(owned, deck, model, progress=None, quick=60, confirm=400, max_swaps=4,
              max_candidates=25, time_limit=600):
-    """Returns dict: deck, start_score, score, swaps [(out, in, gain)], unmodelled."""
+    """Returns dict: deck, start_score, score, swaps [(out, in, gain)], unmodelled,
+    not_owned (cards in your deck list that aren't ticked as yours: left out).
+    Only ticked cards are ever suggested."""
     t0 = time.time()
     say = progress or (lambda msg: None)
-    current = list(dict.fromkeys(deck))[:DECK_SIZE]
+    owned_set = set(owned)
+    listed = list(dict.fromkeys(deck))
+    not_owned = [c for c in listed if c not in owned_set]
+    current = [c for c in listed if c in owned_set][:DECK_SIZE]
     pool = [c for c in dict.fromkeys(owned) if c not in current]
     if len(current) < DECK_SIZE:
         # Fill a short deck with the best-looking cards first.
@@ -44,6 +49,8 @@ def optimise(owned, deck, model, progress=None, quick=60, confirm=400, max_swaps
     if len(current) < DECK_SIZE:
         raise ValueError(f"need at least {DECK_SIZE} cards; only {len(current)} ticked")
 
+    if not_owned:
+        say("Left out (not ticked as yours): " + ", ".join(not_owned))
     say("Testing your current deck…")
     start = base = score(current, model, confirm)
     swaps = []
@@ -84,12 +91,18 @@ def optimise(owned, deck, model, progress=None, quick=60, confirm=400, max_swaps
         pool.append(out)
 
     unmodelled = sorted({c for c in list(owned) + list(deck) if not get_card(c).modelled})
+    assert all(c in owned_set for c in current)
     return {"deck": current, "start_score": round(start, 3), "score": round(base, 3),
-            "swaps": swaps, "unmodelled": unmodelled, "seconds": round(time.time() - t0, 1)}
+            "swaps": swaps, "unmodelled": unmodelled, "seconds": round(time.time() - t0, 1),
+            "not_owned": not_owned}
 
 
 def describe(result):
     lines = []
+    if result.get("not_owned"):
+        lines.append("In your deck list but not ticked as yours, so left out: "
+                     + ", ".join(result["not_owned"]) + ". (If you do own one, tick it and optimise again.)")
+        lines.append("")
     if result["swaps"]:
         lines.append("Suggested changes:")
         for out, card, gain in result["swaps"]:

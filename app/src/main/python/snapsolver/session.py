@@ -124,6 +124,8 @@ class Session:
         self.played_turn = {}
         self.prev_turn_cards = None
         self.seen = set()        # your cards seen this match
+        self.seen_board = {}     # card -> readings it was seen among your played cards
+        self.seen_hand = {}      # card -> readings it was seen in your hand
         self.prev_lanes = None   # card name -> location, last turn
         self.moved = {}          # card name -> times you moved it
         self.played_by_name = {}
@@ -187,10 +189,13 @@ class Session:
         """Your own cards seen this match (for learning your deck)."""
         from .cards import base_name
         from .extra import is_created
-        for n in [h["name"] for h in board.hand] + [c["name"] for lane in board.my_cards for c in lane]:
-            b = base_name(n)
-            if not b.startswith("Unknown") and not is_created(b):
-                self.seen.add(b)
+        for where, names in ((self.seen_hand, [h["name"] for h in board.hand]),
+                             (self.seen_board, [c["name"] for lane in board.my_cards for c in lane])):
+            for n in set(names):
+                b = base_name(n)
+                if not b.startswith("Unknown") and not is_created(b):
+                    self.seen.add(b)
+                    where[b] = where.get(b, 0) + 1
 
     def _learn_deck(self):
         """After a match: cards you played that aren't in your deck list replace deck-list
@@ -211,7 +216,10 @@ class Session:
         except OSError:
             pass
         deck = list(self.deck)
-        new = [n for n in sorted(self.seen) if n not in deck]
+        # Only a card you surely played joins the list: seen among your played cards in two
+        # readings, or in your hand and then played. One misread doesn't add a card.
+        new = [n for n in sorted(self.seen) if n not in deck
+               and (self.seen_board.get(n, 0) >= 2 or (self.seen_board.get(n, 0) >= 1 and self.seen_hand.get(n, 0) >= 1))]
         if not new:
             return
         recent = [set(m) for m in hist[-3:]]
