@@ -385,6 +385,23 @@ def _hand_slots(n, pitch):
     return [HAND_CENTRE_COST_X + (i - (n - 1) / 2) * pitch for i in range(n)]
 
 
+def read_badge_near(scr: Screen, kind, x, y):
+    """Read a badge that may sit a little off its usual place. In a hand of 5 or
+    more the cards fan out: the end cards are tilted, so their badges sit lower."""
+    v, c = read_badge(scr, kind, x, y)
+    if v is not None and c >= 0.6:
+        return v, c
+    best = (v, c)
+    for dy in (8, 16, 24, -8):
+        for dx in (0, -8, 8, -16, 16):
+            vv, cc = read_badge(scr, kind, x + dx, y + dy)
+            if vv is not None and cc > best[1]:
+                best = (vv, cc)
+        if best[0] is not None and best[1] >= 0.6:
+            break
+    return best
+
+
 def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True):
     """Find the cards in hand.
 
@@ -415,21 +432,29 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True):
     measured = sorted(gaps)[len(gaps) // 2] if gaps else None
 
     def readable(x):
-        cost, _ = read_badge(scr, "cost", int(round(x)), HAND_BADGE_Y)
-        power, _ = read_badge(scr, "power", int(round(x)) + HAND_COST_TO_POWER, HAND_BADGE_Y - 4)
-        return cost, power
+        cost, cc = read_badge_near(scr, "cost", int(round(x)), HAND_BADGE_Y)
+        power, pc = read_badge_near(scr, "power", int(round(x)) + HAND_COST_TO_POWER, HAND_BADGE_Y - 4)
+        # keep a number only if it's read clearly; one clear number is enough to find the card
+        return (cost if cc >= 0.6 else None), (power if pc >= 0.6 else None)
 
+    # Several hand sizes can fit the recognised cards (the middle three of five sit
+    # where a hand of three would), so take the largest one whose other slots all
+    # hold a card.
     layout = None
+    layout_slots = None
     for n in range(max(1, len(picks)), 8):
-        pitch = measured or (HAND_PITCH if n <= 4 else max(120, (REF_W - 215) / (n - 1)))
+        # Up to 4 cards sit at full width, a fixed distance apart; more cards squeeze together.
+        pitch = HAND_PITCH if n <= 4 else (measured or max(120, (REF_W - 215) / (n - 1)))
         slots = _hand_slots(n, pitch)
+        if slots[0] < 15 or slots[-1] > REF_W - HAND_COST_TO_POWER - 15:
+            continue
         if not all(min(abs(x - sl) for sl in slots) < 30 for x in xs):
             continue
         extra = [sl for sl in slots if all(abs(sl - x) >= 30 for x in xs)]
         reads = [(sl, *readable(sl)) for sl in extra]
-        if all(c is not None and p is not None for _, c, p in reads):
+        if all(c is not None or p is not None for _, c, p in reads):
             layout = reads
-            break
+            layout_slots = slots
     if layout is None:
         layout = []
         if picks:
@@ -437,37 +462,55 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True):
 
     cards = []
     for d, x, nm in picks:
+        if layout_slots:   # art matches can be a little off; read the badges where the card is
+            near = min(layout_slots, key=lambda sl: abs(sl - x))
+            if abs(near - x) < 40:
+                x = near
         ix = int(round(x))
-        cost, cost_conf = read_badge(scr, "cost", ix, HAND_BADGE_Y)
-        power, power_conf = read_badge(scr, "power", ix + HAND_COST_TO_POWER, HAND_BADGE_Y - 4)
+        cost, cost_conf = read_badge_near(scr, "cost", ix, HAND_BADGE_Y)
+        power, power_conf = read_badge_near(scr, "power", ix + HAND_COST_TO_POWER, HAND_BADGE_Y - 4)
         base = deck_stats.get(nm)
         if base:
             # A misread cost would make the advice suggest cards you can't afford, so
             # only believe a number that differs from the card's own when it's read clearly.
-            if cost is None or (cost != base[0] and (cost_conf < 0.6 or abs(cost - base[0]) > 2)):
+            # In a crowded hand (5+ cards) the next card's cost badge overlaps this card's
+            # power badge, so use the card's own numbers there.
+            crowded = measured is not None and measured < 215
+            if cost is None or crowded or (cost != base[0] and (cost_conf < 0.6 or abs(cost - base[0]) > 2)):
                 cost = base[0]
-            if power is None or (power != base[1] and power_conf < 0.6):
+            if power is None or crowded or (power != base[1] and power_conf < 0.85):
                 power = base[1]
         cards.append({"name": nm, "cost": cost, "power": power, "match": round(d, 2), "x": x})
 
     from .cards import get_card
     taken = {c["name"] for c in cards}
+    def fits(n, cost, power):
+        d = get_card(n)
+        return (cost is None or d.cost == cost) and (power is None or d.power == power)
+
     for sl, cost, power in layout:
-        cands = [n for n in (deck_list or []) if n not in taken
-                 and (get_card(n).cost, get_card(n).power) == (cost, power)]
+        cands = [n for n in (deck_list or []) if n not in taken and fits(n, cost, power)]
         if not cands:
             # Cards that locations and abilities create (Rocks from Subterranea, etc.)
-            cands = [n for n in TOKENS if (get_card(n).cost, get_card(n).power) == (cost, power)]
+            cands = [n for n in TOKENS if fits(n, cost, power)] if cost is not None and power is not None else []
+        shown = f"{'?' if cost is None else cost}/{'?' if power is None else power}"
         if len(cands) == 1:
             nm = cands[0]
-            if learn:
+            if learn and cost is not None and power is not None:
                 learn_art(nm, scr.crop_img(*hand_art_box(int(round(sl)))))
         elif cands:
             nm = cands[0]
-            problems.append(f"a {cost}/{power} card in hand could be {' or '.join(cands)}; assumed {nm}")
+            problems.append(f"a {shown} card in hand could be {' or '.join(cands)}; assumed {nm}")
+        elif cost is None or power is None:
+            nm = None
+            problems.append(f"couldn't read a card in hand ({shown}); left it out")
         else:
             nm = f"Unknown {cost}/{power}"
             problems.append(f"didn't recognise a {cost}/{power} card in hand; treated as no ability")
+        if nm is None:
+            continue
+        if cost is None or power is None:
+            cost, power = get_card(nm).cost, get_card(nm).power
         taken.add(nm)
         cards.append({"name": nm, "cost": cost, "power": power, "match": None, "x": int(round(sl))})
     cards.sort(key=lambda c: c["x"])
