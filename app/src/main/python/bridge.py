@@ -46,7 +46,7 @@ def analyze(jpeg_path, names_json):
         state, adv = _state["session"].feed(board)
         out = {"state": state, "turn": board.turn, "phase": board.phase}
         if state == "advice":
-            out["short"] = adv.short()
+            out["short"] = adv.short() + f"\n(turn {board.turn}, {board.energy} energy)"
             out["long"] = adv.long() + "\n\nWhat I read:\n" + board.summary()
             _state["last"] = out
         return json.dumps(out)

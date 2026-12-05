@@ -50,6 +50,34 @@ class Session:
         self.advised_turn = None
         self.played_turn = {}
         self.prev_turn_cards = None
+        self.raw_turn = None     # turn digit as read on the previous turn
+        self.turn = None         # turn we worked out it is
+
+    def _fix_turn_and_energy(self, board):
+        """Turns go 1, 2, 3... so once a match is followed from the start, a change
+        in the turn digit means "next turn", whatever the digit was read as. Energy
+        is normally the turn number; a different reading is only believed when clear."""
+        raw = board.turn
+        empty = not any(board.my_cards) and not any(board.opp_cards) and not any(board.my_power or [])
+        if self.turn is not None and raw != self.raw_turn:
+            turn = self.turn + 1
+        elif self.turn is not None:
+            turn = self.turn
+        elif empty:
+            turn = 1  # nothing played yet: the first turn
+        else:
+            cands = [(c, v) for v, c in ((raw, board.turn_conf), (board.energy, board.energy_conf))
+                     if v is not None and 1 <= v <= 7]
+            turn = max(cands)[1] if cands else raw
+        self.raw_turn, self.turn = raw, turn
+        if raw != turn:
+            board.problems.append(f"turn read as {raw}; following the match it's turn {turn}")
+        board.turn = turn
+        e = board.energy
+        if e is None or (e != turn and (board.energy_conf < 0.6 or not 0 <= e <= turn + 2)):
+            if e is not None and e != turn:
+                board.problems.append(f"energy read as {e}; used {turn}")
+            board.energy = turn
 
     def feed(self, board):
         """Returns ("game_over" | "waiting" | "advice", advice or None)."""
@@ -63,7 +91,12 @@ class Session:
         key = _key(board)
         stable = key == self.last_key
         self.last_key = key
-        if not stable or board.turn == self.advised_turn:
+        if not stable:
+            return "waiting", None
+        if board.turn == self.raw_turn and self.turn == self.advised_turn:
+            return "waiting", None
+        self._fix_turn_and_energy(board)
+        if board.turn == self.advised_turn:
             return "waiting", None
 
         # Cards that weren't there at the start of last turn were played last turn.

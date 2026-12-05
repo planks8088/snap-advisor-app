@@ -24,6 +24,14 @@ New builds install over the old one.
    details, and drag it out of the way.
 5. Stop it from the app or its notification.
 
+## Helping it read better
+
+Tick **Save a screenshot at the start of each turn** on the main screen. Each
+time the advisor gives advice, the frame it read is saved to
+*Pictures/SnapAdvisor*. Sending a few games' worth to Claude lets it learn the
+numbers and cards it hasn't seen yet. The bubble also shows the turn and energy
+it used, so a misread is easy to spot.
+
 ## Deck builder
 
 Tap **Deck builder** on the main screen. Tick the cards you own (search helps;

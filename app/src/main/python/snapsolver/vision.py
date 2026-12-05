@@ -118,29 +118,57 @@ def read_badge(scr: Screen, kind, x, y):
                        min_h=k["min_h"], max_h=k["max_h"])
 
 
-def find_badge(scr: Screen, cx, cy, search=(20, 16), bw=38, bh=42, ring=8):
-    """Find an orange power badge near (cx, cy). Returns (x, y, score) or None."""
+def find_badges(scr: Screen, cx, cy, search=(20, 16), bw=38, bh=42, ring=8, top=6):
+    """Candidate positions of an orange power badge near (cx, cy), best first:
+    list of (x, y, score). Nearby glows can outscore the badge itself, so callers
+    try the candidates until one holds a readable number."""
     sx, sy = search
     x0, y0 = cx - sx - bw // 2 - ring, cy - sy - bh // 2 - ring
     region = scr.crop(x0, y0, cx + sx + bw // 2 + ring + 1, cy + sy + bh // 2 + ring + 1)
     if region.size == 0:
-        return None
+        return []
     m = _orange(region).astype(np.int32)
     ii = np.zeros((m.shape[0] + 1, m.shape[1] + 1), np.int64)
     ii[1:, 1:] = m.cumsum(0).cumsum(1)
-    best = None
     H, W = m.shape
+    cands = []
     for yy in range(ring, H - bh - ring, 2):
         for xx in range(ring, W - bw - ring, 2):
             inner = _box_sum(ii, yy, xx, bh, bw) / (bw * bh)
+            if inner < 0.38:
+                continue
             outer_all = _box_sum(ii, yy - ring, xx - ring, bh + 2 * ring, bw + 2 * ring)
             ring_frac = (outer_all - inner * bw * bh) / ((bw + 2 * ring) * (bh + 2 * ring) - bw * bh)
             s = inner - 0.6 * ring_frac
-            if best is None or s > best[2]:
-                best = (x0 + xx + bw // 2, y0 + yy + bh // 2, s, inner)
-    if best is None or best[3] < 0.38 or best[2] < 0.2:
+            if s >= 0.2:
+                cands.append((s, x0 + xx + bw // 2, y0 + yy + bh // 2))
+    cands.sort(reverse=True)
+    picked = []
+    for s, x, y in cands:
+        if all(abs(x - px) > 6 or abs(y - py) > 6 for px, py, _ in picked):
+            picked.append((x, y, s))
+        if len(picked) >= top:
+            break
+    return picked
+
+
+def find_badge(scr: Screen, cx, cy, **kw):
+    """Best badge position near (cx, cy) as (x, y, score), or None."""
+    c = find_badges(scr, cx, cy, **kw)
+    return c[0] if c else None
+
+
+def find_card_badge(scr: Screen, cx, cy):
+    """A card's power badge near (cx, cy): (x, y, power or None), or None if no card."""
+    cands = find_badges(scr, cx, cy)
+    if not cands:
         return None
-    return best[0], best[1], best[2]
+    for x, y, _ in cands:
+        power, _ = read_badge(scr, "card", x, y)
+        if power is not None:
+            return x, y, power
+    x, y, _ = cands[0]
+    return x, y, None
 
 
 # ---------------------------------------------------------------------------
@@ -274,6 +302,8 @@ class Board:
     phase: str = "unknown"          # "my_turn", "not_my_turn", "game_over"
     turn: int | None = None
     energy: int | None = None
+    turn_conf: float = 0.0
+    energy_conf: float = 0.0
     locations: list = field(default_factory=lambda: [None, None, None])
     location_text: list = field(default_factory=lambda: ["", "", ""])
     my_power: list = field(default_factory=lambda: [None, None, None])
@@ -321,15 +351,16 @@ def _phase(scr: Screen) -> str:
 
 
 def read_turn(scr: Screen):
-    """The turn number is the first digit of "t/6" on the End Turn button."""
+    """The turn number is the first digit of "t/6" on the End Turn button.
+    Returns (turn or None, confidence 0-1)."""
     from .digits import classify
     gs = glyphs(scr.crop(*TURN_BOX), min_h=0.25, floor=170)
     if not gs:
-        return None
+        return None, 0.0
     d, dist = classify(gs[0])
     if d is None or dist > 0.35 or not 1 <= d <= 8:
-        return None
-    return d
+        return None, 0.0
+    return d, max(0.0, 1.0 - dist / 0.35)
 
 
 HAND_PITCH = 228            # spacing of cards in a 4-card hand
@@ -395,11 +426,18 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True):
 
     cards = []
     for d, x, nm in picks:
-        cost, power = readable(x)
+        ix = int(round(x))
+        cost, cost_conf = read_badge(scr, "cost", ix, HAND_BADGE_Y)
+        power, power_conf = read_badge(scr, "power", ix + HAND_COST_TO_POWER, HAND_BADGE_Y - 4)
         base = deck_stats.get(nm)
-        cards.append({"name": nm, "cost": cost if cost is not None else (base[0] if base else None),
-                      "power": power if power is not None else (base[1] if base else None),
-                      "match": round(d, 1), "x": x})
+        if base:
+            # A misread cost would make the advice suggest cards you can't afford, so
+            # only believe a number that differs from the card's own when it's read clearly.
+            if cost is None or (cost != base[0] and (cost_conf < 0.6 or abs(cost - base[0]) > 2)):
+                cost = base[0]
+            if power is None or (power != base[1] and power_conf < 0.6):
+                power = base[1]
+        cards.append({"name": nm, "cost": cost, "power": power, "match": round(d, 2), "x": x})
 
     from .cards import get_card
     taken = {c["name"] for c in cards}
@@ -443,8 +481,8 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
     if _phase(scr) == "game_over":
         b.phase = "game_over"
     else:
-        b.turn = read_turn(scr)
-        b.energy, _ = read_badge(scr, "energy", *ENERGY)
+        b.turn, b.turn_conf = read_turn(scr)
+        b.energy, b.energy_conf = read_badge(scr, "energy", *ENERGY)
         b.phase = "my_turn" if b.turn is not None or b.energy is not None else "not_my_turn"
     if b.turn is not None and b.energy is not None and b.energy > b.turn + 1:
         # More than one bonus energy is rare; a misread digit is likelier.
@@ -488,11 +526,10 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
             b.locations[i], b.location_text[i] = ocr_cache[key]
 
         for (sx, sy) in MY_SLOTS[i]:
-            hit = find_badge(scr, sx, sy)
+            hit = find_card_badge(scr, sx, sy)
             if not hit:
                 continue
-            bx, by, _ = hit
-            power, _ = read_badge(scr, "card", bx, by)
+            bx, by, power = hit
             art = scr.crop_img(*board_art_box(bx, by))
             nm, d = identify(art, "full", allowed_cards)
             if (nm is None or d > BOARD_MATCH_MAX) and deck_list:
@@ -505,11 +542,10 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
                 b.problems.append(f"didn't recognise one of your cards at location {i + 1}; treated as no ability")
             b.my_cards[i].append({"name": nm, "power": power, "match": round(d, 1)})
         for (sx, sy) in OPP_SLOTS[i]:
-            hit = find_badge(scr, sx, sy)
+            hit = find_card_badge(scr, sx, sy)
             if not hit:
                 continue
-            bx, by, _ = hit
-            power, _ = read_badge(scr, "card", bx, by)
+            bx, by, power = hit
             b.opp_cards[i].append(power if power is not None else 0)
 
     b.hand, probs = read_hand(scr, allowed_cards, deck_stats, deck_list, learn)

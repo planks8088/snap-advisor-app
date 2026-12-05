@@ -16,6 +16,7 @@ import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -28,6 +29,7 @@ class MainActivity : Activity() {
     companion object {
         const val PREFS = "snap_advisor"
         const val KEY_DECK = "deck"
+        const val KEY_SAVE_SHOTS = "save_shots"
         private const val REQ_CAPTURE = 1
         val DEFAULT_DECK = listOf(
             "Hawkeye", "Quicksilver", "Misty Knight", "Nightcrawler", "Medusa", "Star-Lord",
@@ -99,6 +101,15 @@ class MainActivity : Activity() {
                 startActivity(Intent(this@MainActivity, DeckBuilderActivity::class.java))
             }
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        root.addView(CheckBox(this).apply {
+            text = "Save a screenshot at the start of each turn (in Pictures/SnapAdvisor) " +
+                "so you can send them to improve the screen reading"
+            isChecked = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_SAVE_SHOTS, false)
+            setOnCheckedChangeListener { _, checked ->
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_SAVE_SHOTS, checked).apply()
+            }
+        })
 
         status = TextView(this).apply {
             textSize = 14f

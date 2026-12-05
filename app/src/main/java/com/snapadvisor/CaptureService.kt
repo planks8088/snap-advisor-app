@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
@@ -19,6 +20,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.provider.MediaStore
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
@@ -170,7 +172,13 @@ class CaptureService : Service() {
                 frame.recycle()
                 val out = JSONObject(bridge.callAttr("analyze", frameFile.absolutePath, names).toString())
                 when (out.optString("state")) {
-                    "advice" -> overlay?.setAdvice(out.optString("short"), out.optString("long"))
+                    "advice" -> {
+                        overlay?.setAdvice(out.optString("short"), out.optString("long"))
+                        if (getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
+                                .getBoolean(MainActivity.KEY_SAVE_SHOTS, false)) {
+                            saveForTraining(frameFile, out.optInt("turn", 0))
+                        }
+                    }
                     "game_over" -> overlay?.setStatus("Match over\nwatching…")
                     "error" -> {
                         Log.e(TAG, out.optString("error"))
@@ -182,6 +190,23 @@ class CaptureService : Service() {
             } catch (e: Throwable) {
                 Log.e(TAG, "frame failed", e)
             }
+        }
+    }
+
+    /** Copy a frame into Pictures/SnapAdvisor, where you can find and share it. */
+    private fun saveForTraining(frame: File, turn: Int) {
+        try {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "snap_turn${turn}_${System.currentTimeMillis()}.jpg")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= 29) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/SnapAdvisor")
+                }
+            }
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
+            contentResolver.openOutputStream(uri)?.use { out -> frame.inputStream().use { it.copyTo(out) } }
+        } catch (e: Throwable) {
+            Log.e(TAG, "couldn't save screenshot", e)
         }
     }
 
