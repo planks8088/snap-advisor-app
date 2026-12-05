@@ -270,6 +270,9 @@ class Session:
             return ("game_over" if was_playing else "waiting"), None
         if board.phase != "my_turn" or (board.turn is None and not board.final):
             return "waiting", None
+        if board.final_guess and self.turn is not None and self.turn < _last_turn(board) - 2:
+            # "Final turn" from the button's picture alone, early in a followed match: doubt it.
+            return "waiting", None
 
         key = _key(board)
         stable = assume_stable or key == self.last_key

@@ -20,6 +20,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.DisplayMetrics
 import android.util.Log
@@ -35,6 +36,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
 
 /**
  * Records the screen (with the user's permission), and about once a second hands
@@ -169,6 +171,9 @@ class CaptureService : Service() {
         }
         var previous: IntArray? = null   // thumbnail of the last frame
         var analysed: IntArray? = null   // thumbnail of the last frame that was read
+        var analysedButton: IntArray? = null   // ...and of its End Turn button
+        var analysedAt = 0L
+        var lookAgain = false   // that frame wasn't your turn yet (or couldn't be read)
         while (running) {
             try {
                 Thread.sleep(400)
@@ -180,16 +185,32 @@ class CaptureService : Service() {
                 val thumb = thumbnail(frame)
                 val settled = previous != null && similar(thumb, previous)
                 previous = thumb
-                if (!settled || (analysed != null && similar(thumb, analysed))) {
+                if (!settled) {
+                    frame.recycle()
+                    continue
+                }
+                // The End Turn button lighting up when your turn has finished starting is a
+                // small change to the whole screen, but it's what says you can play: compare
+                // the button on its own. And if the last frame read wasn't your turn yet, look
+                // again every so often even when nothing seems to have changed.
+                val button = buttonThumb(frame)
+                val seen = analysed != null && similar(thumb, analysed) &&
+                    analysedButton != null && sameButton(button, analysedButton)
+                val now = SystemClock.elapsedRealtime()
+                if (seen && !(lookAgain && now - analysedAt >= 1500)) {
                     frame.recycle()
                     continue
                 }
                 analysed = thumb
+                analysedButton = button
+                analysedAt = now
                 FileOutputStream(frameFile).use { frame.compress(Bitmap.CompressFormat.JPEG, 92, it) }
                 val names = readLocationNames(frame)
                 frame.recycle()
                 val out = JSONObject(bridge.callAttr("analyze", frameFile.absolutePath, names, true, thinking).toString())
-                when (out.optString("state")) {
+                val state = out.optString("state")
+                lookAgain = state == "error" || (state == "waiting" && out.optString("phase") == "not_my_turn")
+                when (state) {
                     "advice" -> {
                         overlay?.setAdvice(out.optString("short"), out.optString("long"))
                         if (getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
@@ -283,7 +304,7 @@ class CaptureService : Service() {
             val key = 31 * i + fingerprint(band)
             val text = ocrCache.getOrPut(key) {
                 try {
-                    Tasks.await(recognizer.process(InputImage.fromBitmap(band, 0))).text.replace("\n", " ")
+                    Tasks.await(recognizer.process(InputImage.fromBitmap(band, 0)), 4, TimeUnit.SECONDS).text.replace("\n", " ")
                 } catch (e: Throwable) {
                     ""
                 }
@@ -314,7 +335,7 @@ class CaptureService : Service() {
         if (y1 <= y0) return out
         val band = Bitmap.createBitmap(frame, 0, y0, frame.width, y1 - y0)
         try {
-            val result = Tasks.await(recognizer.process(InputImage.fromBitmap(band, 0)))
+            val result = Tasks.await(recognizer.process(InputImage.fromBitmap(band, 0)), 4, TimeUnit.SECONDS)
             for (block in result.textBlocks) {
                 for (line in block.lines) {
                     val box = line.boundingBox ?: continue
@@ -341,7 +362,7 @@ class CaptureService : Service() {
         val band = Bitmap.createBitmap(frame, x0, y0, x1 - x0, y1 - y0)
         // Not cached: "5/6" and "6/6" look alike to the coarse fingerprint.
         val text = try {
-            Tasks.await(recognizer.process(InputImage.fromBitmap(band, 0))).text.replace("\n", " ")
+            Tasks.await(recognizer.process(InputImage.fromBitmap(band, 0)), 4, TimeUnit.SECONDS).text.replace("\n", " ")
         } catch (e: Throwable) {
             ""
         }
@@ -360,6 +381,34 @@ class CaptureService : Service() {
             px[i] = ((p shr 16 and 0xFF) * 3 + (p shr 8 and 0xFF) * 6 + (p and 0xFF)) / 10
         }
         return px
+    }
+
+    /** A small greyscale copy of the End Turn button. */
+    private fun buttonThumb(frame: Bitmap): IntArray {
+        val s = frame.width / 1080f
+        val dy = (frame.height / s - 2316f) / 2f
+        val x0 = (720 * s).toInt().coerceIn(0, frame.width - 1)
+        val x1 = (1075 * s).toInt().coerceIn(x0 + 1, frame.width)
+        val y0 = ((2090 + dy) * s).toInt().coerceIn(0, frame.height - 1)
+        val y1 = ((2280 + dy) * s).toInt().coerceIn(y0 + 1, frame.height)
+        val band = Bitmap.createBitmap(frame, x0, y0, x1 - x0, y1 - y0)
+        val small = Bitmap.createScaledBitmap(band, 24, 12, true)
+        band.recycle()
+        val px = IntArray(24 * 12)
+        small.getPixels(px, 0, 24, 0, 0, 24, 12)
+        small.recycle()
+        for (i in px.indices) {
+            val p = px[i]
+            px[i] = ((p shr 16 and 0xFF) * 3 + (p shr 8 and 0xFF) * 6 + (p and 0xFF)) / 10
+        }
+        return px
+    }
+
+    /** Same button: its glow animates a little, but lit vs dimmed or "5/6" vs "Final Turn" differ a lot. */
+    private fun sameButton(a: IntArray, b: IntArray): Boolean {
+        var total = 0L
+        for (i in a.indices) total += kotlin.math.abs(a[i] - b[i])
+        return total.toDouble() / a.size < 12.0
     }
 
     /** Same screen, allowing for the game's small background animations. */

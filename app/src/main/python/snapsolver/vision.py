@@ -307,6 +307,7 @@ class Board:
     turn_conf: float = 0.0
     energy_conf: float = 0.0
     final: bool = False             # the End Turn button says "FINAL TURN" instead of "t/6"
+    final_guess: bool = False       # ...worked out from the button's picture, not its text
     locations: list = field(default_factory=lambda: [None, None, None])
     location_text: list = field(default_factory=lambda: ["", "", ""])
     my_power: list = field(default_factory=lambda: [None, None, None])
@@ -387,12 +388,21 @@ def parse_button(text):
     if not text or not text.strip():
         return None
     t = text.lower().replace("\n", " ")
-    if "final" in t:
-        return "final"
     m = re.search(r"([1-8])\s*/\s*[0-9a-z]", t)
     if m:
         return int(m.group(1))
+    # "FINAL TURN" in a slanted font: allow for I read as l, 1 or |, A as 4, and a lost letter
+    w = re.sub(r"[^a-z]", "", t.translate(str.maketrans("1|!4", "iiia")))
+    if re.search(r"f[il]na|[il]nalt|nalturn", w):
+        return "final"
     return None   # anything else: fall back to reading the digit from the image
+
+
+def button_words(scr: Screen) -> bool:
+    """Words, not "t/6", in bright letters on the End Turn button: on the last turn it
+    reads "FINAL TURN". (Words in dim letters, while waiting, aren't picked up.)"""
+    gs = glyphs(scr.crop(*TURN_BOX), min_h=0.25, floor=170)
+    return bool(gs) and len(gs) >= 3
 
 
 def read_turn(scr: Screen):
@@ -506,15 +516,17 @@ def read_badge_near(scr: Screen, kind, x, y):
     """Read a badge that may sit a little off its usual place. In a hand of 5 or
     more the cards fan out: the end cards are tilted, so their badges sit lower."""
     v, c = read_badge(scr, kind, x, y)
-    if v is not None and c >= 0.6:
+    if v is not None and c >= 0.8:
         return v, c
-    best = (v, c)
-    for dy in (8, 16, 24, -8):
-        for dx in (0, -8, 8, -16, 16):
+    # Not clear (a glow or the next card can blur it): also look a little to either side
+    # and lower down, and keep the clearest reading.
+    best = (v, c) if v is not None else (None, 0.0)
+    for dy in (0, 8, 16, 24, -8):
+        for dx in ((-8, 8) if dy == 0 else (0, -8, 8, -16, 16)):
             vv, cc = read_badge(scr, kind, x + dx, y + dy)
             if vv is not None and cc > best[1]:
                 best = (vv, cc)
-        if best[0] is not None and best[1] >= 0.6:
+        if best[0] is not None and best[1] >= 0.8:
             break
     return best
 
@@ -595,7 +607,7 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
             # In a crowded hand (5+ cards) the next card's cost badge overlaps this card's
             # power badge, so use the card's own numbers there.
             crowded = measured is not None and measured < 215
-            if cost is None or crowded or (cost != base[0] and (cost_conf < 0.6 or abs(cost - base[0]) > 2)):
+            if cost is None or crowded or (cost != base[0] and (cost_conf < 0.8 or abs(cost - base[0]) > 2)):
                 cost = base[0]
             if power is None or crowded or (power != base[1] and power_conf < 0.85):
                 power = base[1]
@@ -719,6 +731,18 @@ def _name_board_cards(b, board_text, opp_pos, deck_list):
                 b.opp_named[i][k] = nm
 
 
+_LOOKALIKE = {frozenset(p) for p in ("89", "68", "38", "56", "08", "06", "17", "39", "69", "58")}
+
+
+def _lookalike(read, real):
+    """Could `real` have been read as `read`: same length, one digit swapped for a look-alike."""
+    a, b = str(read), str(real)
+    if real < 0 or len(a) != len(b):
+        return False
+    diff = [(x, y) for x, y in zip(a, b) if x != y]
+    return len(diff) == 1 and frozenset(diff[0]) in _LOOKALIKE
+
+
 def _check_card_powers(b, deck_stats):
     """Your cards' Power should add up to the location's total (location bonuses
     can only add to it). When the cards add up to clearly more, one was misread
@@ -733,7 +757,15 @@ def _check_card_powers(b, deck_stats):
         if len(unread) == 1 and not any(c["name"].startswith("Unknown") for c in unread):
             unread[0]["power"] = total - known   # the one we couldn't read
             continue
-        if unread or known - total < 3:
+        if unread or known <= total:
+            continue
+        if known - total < 3:
+            # A little over: fix it only when one card's number has a look-alike digit
+            # that makes it add up (8 read as 9, 6 as 8...).
+            cands = [c for c in cards if _lookalike(c["power"], total - (known - c["power"]))]
+            if len(cands) == 1:
+                cands[0]["power"] = total - (known - cands[0]["power"])
+                b.problems.append(f"a card's Power at location {i + 1} didn't add up; worked it out from the total")
             continue
 
         def base(c):
@@ -773,6 +805,10 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
             b.turn, b.turn_conf, b.final = None, 1.0, True
         elif isinstance(btn, int):
             b.turn, b.turn_conf = btn, 1.0
+        elif b.turn is None and button_words(scr):
+            # The text reader missed it, but the lit button shows words where "t/6"
+            # would be: the last turn. (The session checks this fits the match.)
+            b.final = b.final_guess = True
         # Your turn to play when "t/6" (or "Final Turn") shows on the End Turn button
         # and the button is lit (it's dimmed while the turn is still starting).
         b.phase = "my_turn" if (b.turn is not None or b.final) and button_active(scr) else "not_my_turn"
