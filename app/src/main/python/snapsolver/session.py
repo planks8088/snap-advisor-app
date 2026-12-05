@@ -15,7 +15,7 @@ def opponent_for(deck_list, cache_path):
     """Opponent model tuned to the deck's strength, cached per deck."""
     if not deck_list:
         return OpponentModel()
-    key = "|".join(sorted(deck_list))
+    key = "v2|" + "|".join(sorted(deck_list))  # v2: simulated play values Ongoing cards
     try:
         with open(cache_path) as f:
             cache = json.load(f)

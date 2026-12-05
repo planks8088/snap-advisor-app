@@ -52,3 +52,56 @@ def analyze(jpeg_path, names_json):
         return json.dumps(out)
     except Exception:
         return json.dumps({"state": "error", "error": traceback.format_exc()[-1500:]})
+
+
+# ---------------------------------------------------------------------------
+# Deck builder
+# ---------------------------------------------------------------------------
+
+# Cards seen in your collection screenshots, ticked by default with the starter cards.
+_KNOWN_OWNED = ["Ant Man", "Spider-Ham", "Squirrel Girl", "Wolfsbane", "Sentinel"]
+
+
+def card_list(files_dir):
+    """All collectible cards, for the owned-cards checklist (JSON list)."""
+    os.environ.setdefault("SNAP_DATA_DIR", files_dir)
+    from snapsolver import carddb
+    from snapsolver.cards import get_card
+    out = []
+    for name in carddb.card_names(released_only=True):
+        rec = carddb.card(name)
+        source = (rec or {}).get("source") or ""
+        if source in ("", "None"):
+            continue  # alternate-mode and generated cards
+        d = get_card(name)
+        out.append({"name": name, "cost": d.cost, "power": d.power, "ability": d.text or "",
+                    "modelled": d.modelled, "starter": source == "Starter Card"})
+    out.sort(key=lambda c: (c["cost"], c["name"]))
+    return json.dumps(out)
+
+
+def default_owned(deck_json):
+    """Starter cards + your deck + cards seen in your collection."""
+    from snapsolver import carddb
+    starter = [n for n in carddb.card_names() if (carddb.card(n) or {}).get("source") == "Starter Card"]
+    return json.dumps(sorted(set(starter + json.loads(deck_json) + _KNOWN_OWNED)))
+
+
+def optimise(owned_json, deck_json, files_dir, progress=None):
+    """Search for a stronger deck. progress: object with report(str), called as it goes."""
+    try:
+        os.environ.setdefault("SNAP_DATA_DIR", files_dir)
+        from snapsolver.deckbuilder import describe, optimise as _optimise
+        from snapsolver.session import opponent_for
+
+        owned = json.loads(owned_json)
+        deck = [n.strip() for n in json.loads(deck_json) if n and n.strip()]
+        say = (lambda msg: progress.report(msg)) if progress is not None else None
+        if say:
+            say("Tuning the test opponent to your current deck…")
+        model = opponent_for(deck, os.path.join(files_dir, "opponent_cache.json"))
+        result = _optimise(owned, deck, model, progress=say)
+        return json.dumps({"ok": True, "deck": result["deck"], "text": describe(result)})
+    except Exception as e:
+        return json.dumps({"ok": False, "text": f"Couldn't optimise: {e}",
+                           "error": traceback.format_exc()[-1500:]})

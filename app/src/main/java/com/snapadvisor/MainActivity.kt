@@ -91,6 +91,14 @@ class MainActivity : Activity() {
             }
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         root.addView(buttons)
+        root.addView(Button(this).apply {
+            text = "Deck builder"
+            setOnClickListener {
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString(KEY_DECK, deckEdit.text.toString()).apply()
+                startActivity(Intent(this@MainActivity, DeckBuilderActivity::class.java))
+            }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         status = TextView(this).apply {
             textSize = 14f
@@ -108,6 +116,11 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        if (prefs.getBoolean(DeckBuilderActivity.KEY_DECK_CHANGED, false)) {
+            deckEdit.setText(loadDeck(this).joinToString("\n"))
+            prefs.edit().putBoolean(DeckBuilderActivity.KEY_DECK_CHANGED, false).apply()
+        }
         status.text = when {
             CaptureService.running -> "Running. Switch to Marvel Snap."
             !Settings.canDrawOverlays(this) -> "Needs permission to show the advice bubble over other apps. Tap Start."

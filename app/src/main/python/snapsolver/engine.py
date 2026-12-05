@@ -487,14 +487,32 @@ def greedy_play(g):
     """Fast stand-in for your own future turns inside a simulation."""
     hand = g.hand
     n = len(hand)
+    # What each card adds. For Ongoing cards (Iron Man, Ka-Zar...) that depends on
+    # the board, so measure it at the best location; otherwise use its Power.
+    worth = []
+    for nm in hand:
+        d = get_card(nm)
+        if d.has_ongoing:
+            base = sum(powers(g)[0])
+            gain = None
+            for li in range(3):
+                if not can_play_here(g, li, nm):
+                    continue
+                inst = CardInst(nm)
+                g.lanes[li].mine.append(inst)
+                after = sum(powers(g)[0])
+                g.lanes[li].mine.pop()
+                gain = after - base if gain is None else max(gain, after - base)
+            worth.append(d.power if gain is None else gain)
+        else:
+            worth.append(d.power)
     best, best_val = (), -1.0
     for mask in range(1, 1 << n):
         cost = power = 0
         for i in range(n):
             if mask >> i & 1:
-                d = get_card(hand[i])
-                cost += d.cost
-                power += d.power
+                cost += get_card(hand[i]).cost
+                power += worth[i]
         if cost <= g.energy:
             val = power + 0.6 * cost
             if val > best_val:

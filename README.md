@@ -24,6 +24,15 @@ New builds install over the old one.
    details, and drag it out of the way.
 5. Stop it from the app or its notification.
 
+## Deck builder
+
+Tap **Deck builder** on the main screen. Tick the cards you own (search helps;
+long-press a card to read its ability), then tap **Optimise**. It plays
+simulated games with your deck and with one-card swaps, and keeps a swap only
+when a longer test confirms it wins more often. Tap **Use this deck** to make the
+result your advisor deck (build it in Marvel Snap as well). Cards marked * have
+abilities the simulator doesn't model yet, so it may undervalue them.
+
 ## How it's built
 
 - `app/src/main/java/com/snapadvisor/`: Kotlin. Screen capture
