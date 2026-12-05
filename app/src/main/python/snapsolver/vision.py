@@ -361,6 +361,20 @@ def _phase(scr: Screen) -> str:
     return "in_game" if red > 0.04 else "game_over"
 
 
+END_TURN_BOX = (740, 2100, 1060, 2270)
+
+
+def button_active(scr: Screen) -> bool:
+    """The End Turn button is lit (white letters) when you can play. While the
+    turn is still starting (cards being drawn, locations revealing, energy
+    filling up) or while waiting for the opponent, it is dimmed."""
+    c = scr.crop(*END_TURN_BOX).astype(np.int16)
+    if c.size == 0:
+        return True
+    white = (c.min(axis=-1) > 200).mean()
+    return white > 0.02
+
+
 def parse_button(text):
     """The End Turn button's text, as read by the phone's text recognition:
     a turn number, "final", or None (no usable text)."""
@@ -400,6 +414,13 @@ HAND_CENTRE_COST_X = 450.5  # cost-badge x of the middle of the hand
 
 def _hand_slots(n, pitch):
     return [HAND_CENTRE_COST_X + (i - (n - 1) / 2) * pitch for i in range(n)]
+
+
+def card_in_hand_at(scr: Screen, x) -> bool:
+    """Is there a card at this hand slot? Card art is bright and busy; the empty
+    background beside the hand is dark and smooth."""
+    a = np.asarray(scr.crop_img(*hand_art_box(int(round(x))))).astype(np.int16)
+    return a.size > 0 and a.mean() > 45 and a.std() > 30
 
 
 def read_badge_near(scr: Screen, kind, x, y):
@@ -468,6 +489,8 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True):
         if not all(min(abs(x - sl) for sl in slots) < 30 for x in xs):
             continue
         extra = [sl for sl in slots if all(abs(sl - x) >= 30 for x in xs)]
+        if not all(card_in_hand_at(scr, sl) for sl in extra):
+            continue
         reads = [(sl, *readable(sl)) for sl in extra]
         if all(c is not None or p is not None for _, c, p in reads):
             layout = reads
@@ -565,8 +588,9 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
             b.turn, b.turn_conf, b.final = None, 1.0, True
         elif isinstance(btn, int):
             b.turn, b.turn_conf = btn, 1.0
-        # Your turn to play when "t/6" (or "Final Turn") shows on the End Turn button.
-        b.phase = "my_turn" if b.turn is not None or b.final else "not_my_turn"
+        # Your turn to play when "t/6" (or "Final Turn") shows on the End Turn button
+        # and the button is lit (it's dimmed while the turn is still starting).
+        b.phase = "my_turn" if (b.turn is not None or b.final) and button_active(scr) else "not_my_turn"
     if b.turn is not None and b.energy is not None and b.energy > b.turn + 1:
         # More than one bonus energy is rare; a misread digit is likelier.
         b.problems.append(f"read energy as {b.energy} on turn {b.turn}; used {b.turn}")

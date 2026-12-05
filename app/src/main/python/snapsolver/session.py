@@ -151,6 +151,21 @@ class Session:
                 board.problems.append(f"energy read as {e}; used {turn}")
             board.energy = turn
 
+    @staticmethod
+    def _sig(board):
+        return (len(board.hand), board.energy if board.energy_conf >= 0.6 else None,
+                sum(len(l) for l in board.my_cards))
+
+    def _grew(self, board):
+        """Same turn, but the turn hadn't finished starting when it was advised: you've
+        since drawn a card or got more Energy, and haven't played anything yet."""
+        sig = getattr(self, "advised_sig", None)
+        if sig is None:
+            return False
+        hand, energy, cards = self._sig(board)
+        more_energy = energy is not None and sig[1] is not None and energy > sig[1]
+        return cards == sig[2] and (hand > sig[0] or more_energy)
+
     def feed(self, board, assume_stable=False):
         """Returns ("game_over" | "waiting" | "advice", advice or None).
 
@@ -175,10 +190,10 @@ class Session:
         if not stable:
             return "waiting", None
         raw = "final" if board.final else board.turn
-        if raw == self.raw_turn and self.turn == self.advised_turn:
+        if raw == self.raw_turn and self.turn == self.advised_turn and not self._grew(board):
             return "waiting", None
         self._fix_turn_and_energy(board)
-        if board.turn == self.advised_turn:
+        if board.turn == self.advised_turn and not self._grew(board):
             return "waiting", None
 
         # Cards that weren't there at the start of last turn were played last turn.
@@ -193,6 +208,7 @@ class Session:
                 c["played_turn"] = self.played_turn.get((i, j, c["name"]))
 
         self.advised_turn = board.turn
+        self.advised_sig = self._sig(board)
         if getattr(self, "on_think", None):
             try:
                 self.on_think(f"Thinking…\n(turn {board.turn}, {board.energy} energy)")
