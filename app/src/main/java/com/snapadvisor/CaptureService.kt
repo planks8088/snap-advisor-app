@@ -100,7 +100,7 @@ class CaptureService : Service() {
 
         overlay = Overlay(this).also {
             it.show()
-            it.setStatus("Snap Advisor: getting ready…")
+            it.setStatus("Snap Advisor\ngetting ready…")
         }
         running = true
         worker = Thread({ loop(w, h) }, "advisor").also { it.start() }
@@ -148,13 +148,13 @@ class CaptureService : Service() {
         try {
             if (!Python.isStarted()) Python.start(AndroidPlatform(this))
             bridge = Python.getInstance().getModule("bridge")
-            overlay?.setStatus("Snap Advisor: loading cards…")
+            overlay?.setStatus("Snap Advisor\nloading cards…")
             val msg = bridge.callAttr("start", filesDir.absolutePath, MainActivity.deckJson(this)).toString()
             Log.i(TAG, msg)
-            overlay?.setStatus("Snap Advisor: watching…\nAdvice appears when your turn starts.")
+            overlay?.setStatus("Snap Advisor\nwatching…")
         } catch (e: Throwable) {
             Log.e(TAG, "start failed", e)
-            overlay?.setAdvice("Snap Advisor couldn't start (tap)", e.toString())
+            overlay?.setAdvice("Couldn't start\n(tap)", e.toString())
             return
         }
 
@@ -162,6 +162,8 @@ class CaptureService : Service() {
         while (running) {
             try {
                 Thread.sleep(900)
+                // The open details panel covers the board, so frames now would be misread.
+                if (overlay?.expanded == true) continue
                 val frame = grab(w, h) ?: continue
                 FileOutputStream(frameFile).use { frame.compress(Bitmap.CompressFormat.JPEG, 92, it) }
                 val names = readLocationNames(frame)
@@ -169,10 +171,10 @@ class CaptureService : Service() {
                 val out = JSONObject(bridge.callAttr("analyze", frameFile.absolutePath, names).toString())
                 when (out.optString("state")) {
                     "advice" -> overlay?.setAdvice(out.optString("short"), out.optString("long"))
-                    "game_over" -> overlay?.setStatus("Snap Advisor: match over. Watching for the next one…")
+                    "game_over" -> overlay?.setStatus("Match over\nwatching…")
                     "error" -> {
                         Log.e(TAG, out.optString("error"))
-                        overlay?.setAdvice("Snap Advisor hit an error (tap)", out.optString("error"))
+                        overlay?.setAdvice("Error\n(tap)", out.optString("error"))
                     }
                 }
             } catch (e: InterruptedException) {

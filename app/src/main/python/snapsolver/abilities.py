@@ -562,4 +562,10 @@ def parse_location(name, text):
         m = _full(pattern, t)
         if m:
             return build(m), True
+    # One-off effects when the location is revealed (cards added, drawn, discarded...):
+    # whatever they did is already on the board or in your hand.
+    if re.match(r"(Add |Draw |Discard |Get a copy|Copy the highest|Steal the leftmost|Shuffle |"
+                r"Give a card in each player|Give \+\d+ Power to cards in players' hands|"
+                r"Replace both decks|Destroy the other locations|Fill each player's hand)", t):
+        return {}, True
     return {}, False

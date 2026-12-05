@@ -446,6 +446,10 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
         b.turn = read_turn(scr)
         b.energy, _ = read_badge(scr, "energy", *ENERGY)
         b.phase = "my_turn" if b.turn is not None or b.energy is not None else "not_my_turn"
+    if b.turn is not None and b.energy is not None and b.energy > b.turn + 1:
+        # More than one bonus energy is rare; a misread digit is likelier.
+        b.problems.append(f"read energy as {b.energy} on turn {b.turn}; used {b.turn}")
+        b.energy = b.turn
     if b.phase == "my_turn" and b.turn is None and b.energy is not None:
         b.turn = min(6, b.energy)
         b.problems.append("couldn't read the turn number; assumed turn = energy")

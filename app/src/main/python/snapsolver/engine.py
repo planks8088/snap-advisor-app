@@ -593,9 +593,10 @@ class Advice:
     def short(self):
         """Fits in a phone notification."""
         p = round(100 * self.best.score)
+        play = "\n".join(f"{base_name(nm)} → {LANE_NAMES[li]}" for nm, li in self.best.play) or "Pass"
         if self.cubes == "RETREAT":
-            return f"RETREAT · win ~{p}%\nIf you stay: {describe_play(self.best.play)}"
-        return f"{describe_play(self.best.play)}\nWin ~{p}% · {self.cubes}"
+            return f"RETREAT · win ~{p}%\nIf you stay:\n{play}"
+        return f"{play}\nWin ~{p}% · {self.cubes}"
 
     def long(self, top=4):
         lines = [f"Best: {describe_play(self.best.play)}",
@@ -650,11 +651,15 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
     notes = list(notes or [])
     for i, ln in enumerate(g.lanes):
         if ln.loc and not is_known(ln.loc):
-            what = f"'{ln.loc}' ({ln.ld.text})" if ln.ld.text else f"'{ln.loc}'"
-            notes.append(f"{LANE_NAMES[i]} location {what} isn't modelled; treated as no effect.")
+            if ln.ld.text.startswith("("):
+                notes.append(f"{LANE_NAMES[i]} location '{ln.loc}' isn't one I know (misread?); treated as no effect.")
+            else:
+                notes.append(f"{LANE_NAMES[i]} location '{ln.loc}' ({ln.ld.text}) isn't modelled; treated as no effect.")
     seen = set()
     for nm in list(g.hand) + [c.name for ln in g.lanes for c in ln.mine]:
         d = get_card(nm)
+        if nm.startswith("Unknown"):
+            continue  # the screen reader already says it didn't recognise this card
         if not d.modelled and base_name(nm) not in seen:
             seen.add(base_name(nm))
             notes.append(f"{base_name(nm)}'s ability isn't modelled ({d.text}); treated as no ability.")
