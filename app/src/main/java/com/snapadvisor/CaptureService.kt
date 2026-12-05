@@ -279,7 +279,38 @@ class CaptureService : Service() {
             names.put(text)
         }
         names.put(readButton(frame, s, dy))
+        names.put(readHandNames(frame, s, dy))
         return names.toString()
+    }
+
+    /**
+     * Names printed on the cards in your hand, with where they are (in the 1080-wide
+     * layout the Python side uses), so a card can be recognised even when it isn't
+     * in your deck list or its art hasn't been seen before.
+     */
+    private fun readHandNames(frame: Bitmap, s: Float, dy: Float): JSONArray {
+        val out = JSONArray()
+        val top = 1890f
+        val y0 = ((top + dy) * s).toInt().coerceAtLeast(0)
+        val y1 = ((2085 + dy) * s).toInt().coerceAtMost(frame.height)
+        if (y1 <= y0) return out
+        val band = Bitmap.createBitmap(frame, 0, y0, frame.width, y1 - y0)
+        try {
+            val result = Tasks.await(recognizer.process(InputImage.fromBitmap(band, 0)))
+            for (block in result.textBlocks) {
+                for (line in block.lines) {
+                    val box = line.boundingBox ?: continue
+                    out.put(JSONObject()
+                        .put("t", line.text)
+                        .put("x", (box.exactCenterX() / s).toDouble())
+                        .put("y", (y0 / s - dy + box.exactCenterY() / s).toDouble()))
+                }
+            }
+        } catch (e: Throwable) {
+            // no names this time; the art and the cost and power still work
+        }
+        band.recycle()
+        return out
     }
 
     /** Text on the End Turn button: "End Turn 5/6", "End Turn Final Turn", ... */

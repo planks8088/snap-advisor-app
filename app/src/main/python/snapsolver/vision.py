@@ -416,6 +416,79 @@ def _hand_slots(n, pitch):
     return [HAND_CENTRE_COST_X + (i - (n - 1) / 2) * pitch for i in range(n)]
 
 
+# ---------------------------------------------------------------------------
+# Card names (read by the phone's text recognition) matched against every card
+# ---------------------------------------------------------------------------
+
+_NAMES = None
+
+
+def _norm(s):
+    return re.sub(r"[^A-Z0-9]", "", (s or "").upper())
+
+
+def _name_index():
+    global _NAMES
+    if _NAMES is None:
+        from . import carddb
+        names = set(carddb.card_names(released_only=False)) | set(TOKENS)
+        _NAMES = [(n, _norm(n)) for n in sorted(names) if len(_norm(n)) >= 3]
+    return _NAMES
+
+
+def name_similarity(text, name):
+    from difflib import SequenceMatcher
+    t, k = _norm(text), _norm(name)
+    if len(t) < 3 or not k:
+        return 0.0
+    r = SequenceMatcher(None, t, k).ratio()
+    if len(t) >= 4 and (t in k or k in t):   # part of a two-line logo ("FANTASTIC")
+        r = max(r, 0.6 + 0.4 * min(len(t), len(k)) / max(len(t), len(k)))
+    return r
+
+
+def card_by_name(text, cost=None, power=None, deck_list=None):
+    """The card whose name best fits text read off a card, as (name, similarity),
+    or (None, 0). Cost and power, when read, settle near-ties (Hulk vs Red Hulk)."""
+    from .cards import get_card
+    deck = set(deck_list or [])
+    best = (None, 0.0, -1.0)
+    for n, _ in _name_index():
+        sim = name_similarity(text, n)
+        if sim < 0.5:
+            continue
+        d = get_card(n)
+        score = sim + (0.25 if cost is not None and d.cost == cost else 0.0) \
+            + (0.15 if power is not None and d.power == power else 0.0) + (0.05 if n in deck else 0.0)
+        if score > best[2]:
+            best = (n, sim, score)
+    name, sim, _ = best
+    if name is None:
+        return None, 0.0
+    d = get_card(name)
+    stats_ok = cost is None or d.cost == cost
+    if sim >= 0.75 or (sim >= 0.55 and stats_ok and (power is None or d.power == power)):
+        return name, sim
+    return None, 0.0
+
+
+def _text_for_cards(hand_text, xs):
+    """Join the text lines that fall on each hand card (cards are listed by their
+    cost-badge x; a card's face runs from there to its power badge)."""
+    out = {x: [] for x in xs}
+    if not hand_text or not xs:
+        return {x: "" for x in xs}
+    for item in hand_text:
+        try:
+            t, tx, ty = str(item.get("t", "")), float(item.get("x")), float(item.get("y", 0))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        near = min(xs, key=lambda x: abs(x + HAND_COST_TO_POWER / 2 - tx))
+        if near - 25 <= tx <= near + HAND_COST_TO_POWER + 25:
+            out[near].append((ty, tx, t))
+    return {x: " ".join(t for _, _, t in sorted(v)) for x, v in out.items()}
+
+
 def card_in_hand_at(scr: Screen, x) -> bool:
     """Is there a card at this hand slot? Card art is bright and busy; the empty
     background beside the hand is dark and smooth."""
@@ -440,7 +513,7 @@ def read_badge_near(scr: Screen, kind, x, y):
     return best
 
 
-def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True):
+def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand_text=None):
     """Find the cards in hand.
 
     Cards whose art the reader knows are found by sliding along the hand and
@@ -524,11 +597,17 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True):
 
     from .cards import get_card
     taken = {c["name"] for c in cards}
+
     def fits(n, cost, power):
         d = get_card(n)
         return (cost is None or d.cost == cost) and (power is None or d.power == power)
 
+    # Cards the art didn't recognise: named from cost and power against your deck.
+    # How sure each guess is decides whether the name on the card can overrule it.
+    notes = {}       # x -> problem to report if the card's name doesn't settle it
+    learnable = set()
     for sl, cost, power in layout:
+        x = int(round(sl))
         cands = [n for n in (deck_list or []) if n not in taken and fits(n, cost, power)]
         if not cands:
             # Cards that locations and abilities create (Rocks from Subterranea, etc.)
@@ -536,24 +615,55 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True):
         shown = f"{'?' if cost is None else cost}/{'?' if power is None else power}"
         if len(cands) == 1:
             nm = cands[0]
-            if learn and cost is not None and power is not None:
-                learn_art(nm, scr.crop_img(*hand_art_box(int(round(sl)))))
+            notes[x] = None
+            if cost is not None and power is not None:
+                learnable.add(x)
         elif cands:
             nm = cands[0]
-            problems.append(f"a {shown} card in hand could be {' or '.join(cands)}; assumed {nm}")
+            notes[x] = f"a {shown} card in hand could be {' or '.join(cands)}; assumed {nm}"
         elif cost is None or power is None:
-            nm = None
-            problems.append(f"couldn't read a card in hand ({shown}); left it out")
+            nm = "?"
+            notes[x] = f"couldn't read a card in hand ({shown}); left it out"
         else:
             nm = f"Unknown {cost}/{power}"
-            problems.append(f"didn't recognise a {cost}/{power} card in hand; treated as no ability")
-        if nm is None:
-            continue
-        if cost is None or power is None:
+            notes[x] = f"didn't recognise a {cost}/{power} card in hand; treated as no ability"
+        if nm != "?" and (cost is None or power is None):
             cost, power = get_card(nm).cost, get_card(nm).power
         taken.add(nm)
-        cards.append({"name": nm, "cost": cost, "power": power, "match": None, "x": int(round(sl))})
+        cards.append({"name": nm, "cost": cost, "power": power, "match": None, "x": x})
     cards.sort(key=lambda c: c["x"])
+
+    # The name on the card settles cards the reader wasn't sure of, and cards that
+    # aren't in your deck list: every card in the game can be recognised this way.
+    texts = _text_for_cards(hand_text, [c["x"] for c in cards]) if hand_text else {}
+    for c in cards:
+        text = texts.get(c["x"], "")
+        if not text:
+            continue
+        nm, sim = card_by_name(text, c["cost"], c["power"], deck_list)
+        if nm is None:
+            continue
+        if nm == c["name"]:   # the name confirms the guess
+            notes[c["x"]] = None
+            learnable.add(c["x"])
+            continue
+        guessed = c["x"] in notes   # named from cost and power, not from its art
+        if not guessed and sim < 0.8:
+            continue   # the art said otherwise and the name isn't clear enough to overrule it
+        d = get_card(nm)
+        c["name"] = nm
+        if c["cost"] is None or abs(c["cost"] - d.cost) > 2:
+            c["cost"] = d.cost
+        if c["power"] is None:
+            c["power"] = d.power
+        notes[c["x"]] = None
+        learnable.add(c["x"])
+
+    for c in cards:
+        if learn and c["x"] in learnable and c["name"] != "?" and not c["name"].startswith("Unknown"):
+            learn_art(c["name"], scr.crop_img(*hand_art_box(c["x"])))
+    problems += [p for p in notes.values() if p]
+    cards = [c for c in cards if c["name"] != "?"]
     return cards, problems
 
 
@@ -564,7 +674,7 @@ def _band_key(c: np.ndarray) -> bytes:
 
 def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=None,
                read_location_text=True, deck_list=None, learn=True, location_names=None,
-               button_text=None) -> Board:
+               button_text=None, hand_text=None) -> Board:
     """Read everything on screen. Pass the same ocr_cache dict between calls to
     skip re-reading location names that haven't changed. location_names: text
     already read from the three name bands by another OCR (the Android app uses
@@ -655,6 +765,6 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
             bx, by, power = hit
             b.opp_cards[i].append(power if power is not None else 0)
 
-    b.hand, probs = read_hand(scr, allowed_cards, deck_stats, deck_list, learn)
+    b.hand, probs = read_hand(scr, allowed_cards, deck_stats, deck_list, learn, hand_text=hand_text)
     b.problems += probs
     return b

@@ -166,6 +166,20 @@ class Session:
         more_energy = energy is not None and sig[1] is not None and energy > sig[1]
         return cards == sig[2] and (hand > sig[0] or more_energy)
 
+    def _not_in_deck(self, board):
+        """Cards you have that aren't in the deck list you entered (created cards aside)."""
+        from .cards import base_name
+        from .extra import is_created
+        deck = {base_name(n) for n in self.deck}
+        seen = [h["name"] for h in board.hand] + [c["name"] for lane in board.my_cards for c in lane]
+        out = []
+        for n in seen:
+            b = base_name(n)
+            if b.startswith("Unknown") or b in deck or b in out or is_created(b):
+                continue
+            out.append(b)
+        return out
+
     def feed(self, board, assume_stable=False):
         """Returns ("game_over" | "waiting" | "advice", advice or None).
 
@@ -215,6 +229,11 @@ class Session:
             except Exception:
                 pass
         notes = list(board.problems)
+        extra = self._not_in_deck(board)
+        if extra:
+            names = extra[0] if len(extra) == 1 else ", ".join(extra[:-1]) + " and " + extra[-1]
+            notes.append(f"{names} {'is' if len(extra) == 1 else 'are'}n't in your deck list, so the cards "
+                         "you're likely to draw next may be off. Update your deck in the app.")
         g = game_from_state(board.to_state(self.deck), notes=notes)
         adv = advise(g, model=self.model, notes=notes, time_limit=self.time_limit)
         self.predictions.append((board.turn, adv.best.score))

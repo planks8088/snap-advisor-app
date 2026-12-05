@@ -44,11 +44,13 @@ def analyze(jpeg_path, names_json, stable=False, progress=None):
         img = Image.open(jpeg_path)
         img.load()
         names = json.loads(names_json) if names_json else None
-        button = None
+        button = hand_text = None
+        if names and len(names) > 4:   # 5th entry: names on the cards in hand, with positions
+            hand_text = names[4] if isinstance(names[4], list) else None
         if names and len(names) > 3:   # 4th entry: the End Turn button's text
             button, names = names[3], names[:3]
         board = read_board(img, deck_stats=_state["stats"], deck_list=_state["deck"],
-                           location_names=names, button_text=button)
+                           location_names=names, button_text=button, hand_text=hand_text)
         state, adv = _state["session"].feed(board, assume_stable=bool(stable))
         out = {"state": state, "turn": board.turn, "phase": board.phase}
         if state == "advice":
