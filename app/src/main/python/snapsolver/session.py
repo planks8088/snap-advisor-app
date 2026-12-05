@@ -34,6 +34,11 @@ def opponent_for(deck_list, cache_path):
     return OpponentModel(**cache[key])
 
 
+# How far results may move the stand-in opponent's strength. A run of wins can be
+# skill or luck, so the adjustment is small and bounded.
+MULT_MIN, MULT_MAX = 0.8, 1.25
+
+
 class Calibration:
     """Learns from your real results how strong your opponents actually are.
 
@@ -48,7 +53,7 @@ class Calibration:
         try:
             with open(path) as f:
                 d = json.load(f)
-            self.mult = float(d.get("mult", 1.0))
+            self.mult = min(MULT_MAX, max(MULT_MIN, float(d.get("mult", 1.0))))
             self.games = int(d.get("games", 0))
             self.history = list(d.get("history", []))
         except (OSError, ValueError):
@@ -62,7 +67,7 @@ class Calibration:
     def record(self, predicted, won):
         """predicted: average win chance given during the match; won: 1, 0.5 or 0."""
         residual = won - predicted
-        self.mult = min(1.4, max(0.6, self.mult * math.exp(-0.2 * residual)))
+        self.mult = min(MULT_MAX, max(MULT_MIN, self.mult * math.exp(-0.1 * residual)))
         self.games += 1
         self.history = (self.history + [[round(predicted, 3), won]])[-50:]
         try:

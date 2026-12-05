@@ -49,7 +49,8 @@ def digit_mask(crop: np.ndarray, floor: int = 150) -> np.ndarray:
     t = max(floor, _otsu(inner.ravel()))
     white = mn > t
     green = (g - np.maximum(r, b) > 60) & (g > 150)
-    return white | green
+    red = (r > 190) & (g < 65) & (b < 95)        # reduced Power is shown in red
+    return white | green | red
 
 
 def _components(mask: np.ndarray):
@@ -98,12 +99,15 @@ def _components(mask: np.ndarray):
     return comps
 
 
-def glyphs(crop: np.ndarray, min_h: float = 0.3, max_h: float = 0.95, floor: int = 150):
-    """Split a badge crop into glyph images (left to right)."""
+def glyphs(crop: np.ndarray, min_h: float = 0.3, max_h: float = 0.95, floor: int = 150, with_sign=False):
+    """Split a badge crop into glyph images (left to right). With with_sign, also
+    says whether a minus sign stands before the number: (glyphs, negative)."""
     mask = digit_mask(crop, floor)
     h, w = mask.shape
     out = []
-    for ys, xs in _components(mask):
+    comps = _components(mask)
+    boxes = {}
+    for ys, xs in comps:
         y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
         gh, gw = y1 - y0, x1 - x0
         if gh < min_h * h or gh > max_h * h or len(ys) < 12:
@@ -119,6 +123,7 @@ def glyphs(crop: np.ndarray, min_h: float = 0.3, max_h: float = 0.95, floor: int
             continue  # the curved glowing rim at the badge's side (thin arc, mostly empty box)
         g = np.zeros((gh, gw), dtype=bool)
         g[ys - y0, xs - x0] = True
+        boxes[x0] = (y0, y1)
         # Two digits fused together: split at the thinnest column.
         if gw > 1.05 * gh:
             cols = g.sum(axis=0)
@@ -133,7 +138,31 @@ def glyphs(crop: np.ndarray, min_h: float = 0.3, max_h: float = 0.95, floor: int
         # Digits of one number share a height; drop shorter specks.
         tallest = max(g.shape[0] for _, g in out)
         out = [(x, g) for x, g in out if g.shape[0] >= 0.8 * tallest]
-    return [g for _, g in out]
+    if not with_sign:
+        return [g for _, g in out]
+    return [g for _, g in out], bool(out) and _minus_before(comps, out[0][0], boxes.get(out[0][0]), mask.shape)
+
+
+def _minus_before(comps, fx0, ybox, shape):
+    """A short flat bar just left of the first digit, at mid height: a minus sign."""
+    if ybox is None:
+        return False
+    fy0, fy1 = ybox
+    dh = fy1 - fy0
+    h, w = shape
+    for ys, xs in comps:
+        y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+        gh, gw = y1 - y0, x1 - x0
+        if x0 == 0 or y0 == 0 or y1 == h:
+            continue
+        if not (x1 <= fx0 + 2 and fx0 - x1 < 0.8 * dh):
+            continue
+        if gh > 0.35 * dh or not (0.22 * dh <= gw <= 1.0 * dh):
+            continue
+        cy = (y0 + y1) / 2
+        if fy0 + 0.25 * dh <= cy <= fy0 + 0.75 * dh and len(ys) >= 0.5 * gh * gw:
+            return True
+    return False
 
 
 def normalize(g: np.ndarray) -> np.ndarray:
@@ -201,9 +230,13 @@ def classify(g: np.ndarray):
 
 
 def read_number(crop: np.ndarray, max_digits: int = 2, floor: int = 150, max_dist: float = 0.35,
-                min_h: float = 0.3, max_h: float = 0.95):
-    """Read a 0-99 number from a badge crop. Returns (value or None, confidence 0-1)."""
-    gs = glyphs(crop, min_h=min_h, max_h=max_h, floor=floor)
+                min_h: float = 0.3, max_h: float = 0.95, signed=False):
+    """Read a number (-99 to 99 with signed) from a badge crop. Returns (value or None, confidence 0-1)."""
+    neg = False
+    if signed:
+        gs, neg = glyphs(crop, min_h=min_h, max_h=max_h, floor=floor, with_sign=True)
+    else:
+        gs = glyphs(crop, min_h=min_h, max_h=max_h, floor=floor)
     if not gs:
         return None, 0.0
     if len(gs) > max_digits:
@@ -218,7 +251,7 @@ def read_number(crop: np.ndarray, max_digits: int = 2, floor: int = 150, max_dis
         digits.append(d)
         worst = max(worst, dist)
     value = int("".join(str(d) for d in digits))
-    return value, max(0.0, 1.0 - worst / max_dist)
+    return (-value if neg else value), max(0.0, 1.0 - worst / max_dist)
 
 
 def _shift(a, dy, dx):

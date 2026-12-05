@@ -1117,10 +1117,15 @@ class Advice:
     cube_reason: str
     notes: list = field(default_factory=list)
     seconds: float = 0.0
+    turn: int = 6
+
+    def shown(self, opt):
+        """Win chance to show: the simulation's, pulled toward 50% early on (see honest)."""
+        return honest(opt.score, self.turn)
 
     def short(self):
         """Fits in a phone notification."""
-        p = round(100 * self.best.score)
+        p = round(100 * self.shown(self.best))
         play = "\n".join(f"{base_name(nm)} → {LANE_NAMES[li]}" for nm, li in self.best.play) or "Pass"
         if self.cubes == "RETREAT":
             return f"RETREAT · win ~{p}%\nIf you stay:\n{play}"
@@ -1128,12 +1133,12 @@ class Advice:
 
     def long(self, top=4):
         lines = [f"Best: {describe_play(self.best.play)}",
-                 f"Win chance ~{round(100 * self.best.score)}%",
+                 f"Win chance ~{round(100 * self.shown(self.best))}%",
                  f"Cubes: {self.cubes} ({self.cube_reason})"]
         if len(self.ranked) > 1:
             lines.append("Other options:")
             for o in self.ranked[1:top]:
-                lines.append(f"  {describe_play(o.play)}: ~{round(100 * o.score)}%")
+                lines.append(f"  {describe_play(o.play)}: ~{round(100 * self.shown(o))}%")
         lines += [f"Note: {n}" for n in self.notes]
         return "\n".join(lines)
 
@@ -1148,6 +1153,16 @@ def _run(g, opt, model, start, stop):
         opt.n += 1
 
 
+# How far to trust the simulation's win chance on each turn. Early on the opponent's
+# hand is unknown and picking the best of many plays flatters the estimate, so it's
+# pulled toward a coin flip; by the last turn little is left to chance.
+TRUST = {1: 0.45, 2: 0.55, 3: 0.65, 4: 0.75, 5: 0.85}
+
+
+def honest(p, turn):
+    return 0.5 + TRUST.get(turn, 0.95) * (p - 0.5)
+
+
 def cube_advice(g, opt):
     """Compare the cube value of playing on, snapping and retreating.
 
@@ -1157,7 +1172,7 @@ def cube_advice(g, opt):
     and retreating is only suggested late (turn 5 on) or after the opponent snaps,
     when there's least left that could turn the game around.
     """
-    shrink = 0.75
+    shrink = TRUST.get(g.turn, 0.95)
     pw = 0.5 + shrink * (opt.p_win - 0.5)
     pl = 0.5 + shrink * ((1.0 - opt.p_win - opt.p_draw) - 0.5)
     score = 0.5 + shrink * (opt.score - 0.5)
@@ -1253,7 +1268,7 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
     ranked = finalists + dropped + options[keep:]
     best = ranked[0]
     cubes, why = cube_advice(g, best)
-    return Advice(best, ranked, cubes, why, notes, time.time() - t0)
+    return Advice(best, ranked, cubes, why, notes, time.time() - t0, turn=g.turn)
 
 
 # ---------------------------------------------------------------------------

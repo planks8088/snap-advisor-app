@@ -115,8 +115,9 @@ def badge_glyphs(scr: Screen, kind, x, y):
 
 def read_badge(scr: Screen, kind, x, y):
     k = BADGES[kind]
+    # Location totals and card Power can go below zero (Negative Zone, Hobgoblin...)
     return read_number(badge_crop(scr, kind, x, y), k["digits"], k["floor"],
-                       min_h=k["min_h"], max_h=k["max_h"])
+                       min_h=k["min_h"], max_h=k["max_h"], signed=kind in ("lane", "card", "power"))
 
 
 def find_badges(scr: Screen, cx, cy, search=(20, 16), bw=38, bh=42, ring=8, top=6):
@@ -672,6 +673,34 @@ def _band_key(c: np.ndarray) -> bytes:
     return small.tobytes()
 
 
+def _check_card_powers(b, deck_stats):
+    """Your cards' Power should add up to the location's total (location bonuses
+    can only add to it). When the cards add up to clearly more, one was misread
+    (a 3 read as 32, a red 0 as 6): fix the least likely one from the total."""
+    from .cards import get_card
+    for i in range(3):
+        total, cards = b.my_power[i], b.my_cards[i]
+        if total is None or not cards:
+            continue
+        unread = [c for c in cards if c["power"] is None]
+        known = sum(c["power"] for c in cards if c["power"] is not None)
+        if len(unread) == 1 and not any(c["name"].startswith("Unknown") for c in unread):
+            unread[0]["power"] = total - known   # the one we couldn't read
+            continue
+        if unread or known - total < 3:
+            continue
+
+        def base(c):
+            st = deck_stats.get(c["name"]) if deck_stats else None
+            return st[1] if st else get_card(c["name"]).power
+        # Which card to fix: the one whose corrected value looks most like its own Power
+        # after the location's shared change (Negative Zone's -3 shows on every card).
+        shift = (total - sum(base(c) for c in cards)) / len(cards)
+        worst = min(cards, key=lambda c: abs(total - (known - c["power"]) - (base(c) + shift)))
+        worst["power"] = total - (known - worst["power"])
+        b.problems.append(f"a card's Power at location {i + 1} didn't add up; worked it out from the total")
+
+
 def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=None,
                read_location_text=True, deck_list=None, learn=True, location_names=None,
                button_text=None, hand_text=None) -> Board:
@@ -765,6 +794,7 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
             bx, by, power = hit
             b.opp_cards[i].append(power if power is not None else 0)
 
+    _check_card_powers(b, deck_stats)
     b.hand, probs = read_hand(scr, allowed_cards, deck_stats, deck_list, learn, hand_text=hand_text)
     b.problems += probs
     return b
