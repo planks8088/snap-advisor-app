@@ -6,9 +6,10 @@ answers once per turn, on the first board that has held still for two frames.
 from __future__ import annotations
 
 import json
+import math
 import os
 
-from .engine import OpponentModel, advise, calibrate_opponent, game_from_state
+from .engine import OpponentModel, advise, calibrate_opponent, game_from_state, result, Game, Lane
 
 
 def opponent_for(deck_list, cache_path):
@@ -33,6 +34,57 @@ def opponent_for(deck_list, cache_path):
     return OpponentModel(**cache[key])
 
 
+class Calibration:
+    """Learns from your real results how strong your opponents actually are.
+
+    After each match it compares the win chances it gave with whether you won,
+    and nudges the stand-in opponent weaker (you win more than predicted) or
+    stronger (less). Stored in a small JSON file.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.mult, self.games, self.history = 1.0, 0, []
+        try:
+            with open(path) as f:
+                d = json.load(f)
+            self.mult = float(d.get("mult", 1.0))
+            self.games = int(d.get("games", 0))
+            self.history = list(d.get("history", []))
+        except (OSError, ValueError):
+            pass
+
+    def adjust(self, model):
+        return OpponentModel(mean_eff=model.mean_eff * self.mult, sd_eff=model.sd_eff * self.mult,
+                             p_skip=model.p_skip, p_burst=model.p_burst, p_disrupt=model.p_disrupt,
+                             focus=model.focus)
+
+    def record(self, predicted, won):
+        """predicted: average win chance given during the match; won: 1, 0.5 or 0."""
+        residual = won - predicted
+        self.mult = min(1.4, max(0.6, self.mult * math.exp(-0.2 * residual)))
+        self.games += 1
+        self.history = (self.history + [[round(predicted, 3), won]])[-50:]
+        try:
+            with open(self.path, "w") as f:
+                json.dump({"mult": round(self.mult, 4), "games": self.games, "history": self.history}, f)
+        except OSError:
+            pass
+
+
+def outcome_from_board(board):
+    """1 / 0.5 / 0 from the final powers on the end screen, or None if unreadable."""
+    if any(p is None for p in board.my_power + board.opp_power):
+        return None
+    lanes = []
+    for i in range(3):
+        ln = Lane(loc=board.locations[i])
+        ln.my_offset = board.my_power[i]
+        ln.opp_offset = board.opp_power[i]
+        lanes.append(ln)
+    return result(Game(turn=6, energy=0, lanes=lanes, hand=[], deck=[]))
+
+
 def _key(board):
     return (board.turn, board.energy, tuple(board.my_power), tuple(board.opp_power),
             tuple(h["name"] for h in board.hand),
@@ -40,9 +92,11 @@ def _key(board):
 
 
 class Session:
-    def __init__(self, deck, model):
+    def __init__(self, deck, model, calibration=None):
         self.deck = deck
-        self.model = model
+        self.base_model = model
+        self.calibration = calibration
+        self.model = calibration.adjust(model) if calibration else model
         self.reset()
 
     def reset(self):
@@ -52,6 +106,7 @@ class Session:
         self.prev_turn_cards = None
         self.raw_turn = None     # turn digit as read on the previous turn
         self.turn = None         # turn we worked out it is
+        self.predictions = []    # (turn, win chance) given this match
 
     def _fix_turn_and_energy(self, board):
         """Turns go 1, 2, 3... so once a match is followed from the start, a change
@@ -87,6 +142,12 @@ class Session:
         """Returns ("game_over" | "waiting" | "advice", advice or None)."""
         if board.phase == "game_over":
             was_playing = self.advised_turn is not None
+            if was_playing and self.calibration is not None:
+                won = outcome_from_board(board)
+                later = [p for t, p in self.predictions if t >= 3] or [p for _, p in self.predictions]
+                if won is not None and later:
+                    self.calibration.record(sum(later) / len(later), won)
+                    self.model = self.calibration.adjust(self.base_model)
             self.reset()
             return ("game_over" if was_playing else "waiting"), None
         if board.phase != "my_turn" or board.turn is None:
@@ -117,4 +178,6 @@ class Session:
         self.advised_turn = board.turn
         notes = list(board.problems)
         g = game_from_state(board.to_state(self.deck), notes=notes)
-        return "advice", advise(g, model=self.model, notes=notes)
+        adv = advise(g, model=self.model, notes=notes)
+        self.predictions.append((board.turn, adv.best.score))
+        return "advice", adv

@@ -623,18 +623,22 @@ def _run(g, opt, model, start, stop):
 def cube_advice(g, opt):
     """Compare the cube value of playing on, snapping and retreating.
 
-    Retreating now loses the current stake; playing to the end doubles it.
-    A pending opponent snap doubles it again.
+    Retreating now loses the current stake; playing to the end doubles it, and a
+    pending opponent snap doubles it again. The win chance is only an estimate
+    (the opponent's hand is unknown), so it's pulled toward a coin flip first,
+    and retreating is only suggested late (turn 5 on) or after the opponent snaps,
+    when there's least left that could turn the game around.
     """
-    # The model is rough, so pull its estimate a little toward a coin flip.
-    pw = 0.5 + 0.85 * (opt.p_win - 0.5)
-    pl = 0.5 + 0.85 * ((1.0 - opt.p_win - opt.p_draw) - 0.5)
-    score = 0.5 + 0.85 * (opt.score - 0.5)
+    shrink = 0.75
+    pw = 0.5 + shrink * (opt.p_win - 0.5)
+    pl = 0.5 + shrink * ((1.0 - opt.p_win - opt.p_draw) - 0.5)
+    score = 0.5 + shrink * (opt.score - 0.5)
     stake = g.stake
     final = stake * 2 * (2 if g.opp_snapped else 1)
     ev_stay = (pw - pl) * final
     ev_retreat = -stake
-    if ev_retreat > ev_stay + 0.05 * stake:
+    late = g.turn >= g.last_turn - 1 or g.opp_snapped
+    if late and score < 0.25 and ev_retreat > ev_stay + 0.05 * stake:
         return "RETREAT", f"staying averages {ev_stay:+.1f} cubes vs {ev_retreat:+.0f} for retreating"
     if not g.i_snapped and score >= 0.65:
         return "SNAP", "you're a clear favourite"
@@ -642,7 +646,9 @@ def cube_advice(g, opt):
         return "PLAY ON", "slight edge, not enough to snap"
     if score >= 0.45:
         return "PLAY ON", "about even"
-    return "PLAY ON", "behind, but retreating costs more on average"
+    if score >= 0.25 or not late:
+        return "PLAY ON", "behind, but there's time to turn it around"
+    return "PLAY ON", "behind; retreating saves little at this stake"
 
 
 def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=None, notes=None):

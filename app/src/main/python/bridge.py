@@ -15,7 +15,7 @@ def start(files_dir, deck_json):
     os.makedirs(files_dir, exist_ok=True)
     from snapsolver import carddb
     from snapsolver.cards import CARDS, get_card
-    from snapsolver.session import Session, opponent_for
+    from snapsolver.session import Calibration, Session, opponent_for
 
     status = [carddb.update()]
     deck = [n.strip() for n in json.loads(deck_json) if n and n.strip()]
@@ -27,7 +27,7 @@ def start(files_dir, deck_json):
     _state.update(
         deck=deck,
         stats={n: (get_card(n).cost, get_card(n).power) for n in list(CARDS) + deck},
-        session=Session(deck, model),
+        session=Session(deck, model, Calibration(os.path.join(files_dir, "calibration.json"))),
         last=None,
     )
     return "\n".join(status)

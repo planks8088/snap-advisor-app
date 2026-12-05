@@ -24,6 +24,14 @@ New builds install over the old one.
    details, and drag it out of the way.
 5. Stop it from the app or its notification.
 
+## Snap and retreat advice
+
+The win chance is an estimate, so the advice is cautious: it only says
+**RETREAT** from turn 5 on (or after the opponent snaps), when the estimate is
+very low and there's little left that could turn things around. After every
+match it compares the win chances it gave with whether you actually won, and
+adjusts how strong it assumes your opponents are.
+
 ## Helping it read better
 
 Tick **Save a screenshot at the start of each turn** on the main screen. Each
