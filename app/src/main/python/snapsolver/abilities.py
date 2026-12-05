@@ -260,10 +260,279 @@ def _eot_unless_winning(bonus):
     return after_turn
 
 
+# ---------------------------------------------------------------------------
+# More mechanics: random targets, hand and deck, destroy, discard, move
+# ---------------------------------------------------------------------------
+
+def _eng():
+    from . import engine
+    return engine
+
+
+def _token(name, cost, power):
+    """A created card the card list doesn't have (e.g. White Tiger's Tiger)."""
+    from .cards import CARDS, card
+    if name not in CARDS:
+        from . import carddb
+        if carddb.card(name) is None:
+            card(name, cost, power, "(created card)", verified=True)
+    return name
+
+
+def _others_here(g, li, inst):
+    return [c for c in g.lanes[li].mine if c is not inst and c.revealed]
+
+
+def _repeat_reveals(g, li, inst):
+    for c in _others_here(g, li, inst):
+        if c.d.on_reveal and not c.silenced:
+            c.d.on_reveal(g, li, c)
+
+
+def _token_elsewhere(name, power):
+    def on_reveal(g, li, inst):
+        e = _eng()
+        spots = [j for j in range(3) if j != li and len(g.lanes[j].mine) < g.lanes[j].capacity]
+        if spots:
+            e.add_card(g, e.rng_of(g).choice(spots), name, power)
+    return on_reveal
+
+
+def _give_n_random(n, bonus):
+    def on_reveal(g, li, inst):
+        mine = [c for lane in g.lanes for c in lane.mine if c is not inst and c.revealed]
+        rng = _eng().rng_of(g)
+        for c in rng.sample(mine, min(n, len(mine))):
+            c.buff += bonus
+    return on_reveal
+
+
+def _buff_deck_top(bonus):
+    def on_reveal(g, li, inst):
+        if g.deck:
+            g.deck[-1] = _eng().restat(g.deck[-1], dpower=bonus)
+    return on_reveal
+
+
+def _buff_deck_all(bonus):
+    def on_reveal(g, li, inst):
+        g.deck = [_eng().restat(n, dpower=bonus) for n in g.deck]
+    return on_reveal
+
+
+def _buff_hand_all(bonus):
+    def on_reveal(g, li, inst):
+        g.hand = [_eng().restat(n, dpower=bonus) for n in g.hand]
+    return on_reveal
+
+
+def _next_card_bonus(bonus):
+    def on_reveal(g, li, inst):
+        g.next_bonus = (bonus, g.turn)
+    return on_reveal
+
+
+def _merge(g, li, inst):
+    others = _others_here(g, li, inst)
+    if others:
+        e = _eng()
+        target = e.rng_of(g).choice(others)
+        target.buff += e.card_power_raw(g, li, inst)
+        g.lanes[li].mine.remove(inst)
+
+
+def _discard_pick(how):
+    def on_reveal(g, li, inst):
+        if not g.hand:
+            return
+        from .cards import get_card
+        e = _eng()
+        if how == "rightmost":
+            nm = g.hand[-1]
+        elif how == "most":
+            nm = max(g.hand, key=lambda n: get_card(n).cost)
+        elif how == "least":
+            nm = min(g.hand, key=lambda n: get_card(n).cost)
+        elif how == "odd":
+            odd = [n for n in g.hand if get_card(n).cost % 2 == 1]
+            if not odd:
+                return
+            nm = e.rng_of(g).choice(odd)
+        else:
+            nm = e.rng_of(g).choice(g.hand)
+        e.discard(g, nm)
+    return on_reveal
+
+
+def _destroy_others_here_plain(g, li, inst):
+    e = _eng()
+    for c in _others_here(g, li, inst):
+        e.destroy(g, li, c)
+
+
+def _destroy_enemy_one_cost(g, li, inst):
+    # The opponent's cards are only known by power; 1-Cost cards are usually 3 or less.
+    small = [p for p in g.lanes[li].opp_cards if p <= 3]
+    if small:
+        g.lanes[li].opp_cards.remove(min(small))
+
+
+def _destroy_all_one_cost(g, li, inst):
+    e = _eng()
+    for j, lane in enumerate(g.lanes):
+        for c in [c for c in lane.mine if c.revealed and c.cost == 1 and c is not inst]:
+            e.destroy(g, j, c)
+        lane.opp_cards = [p for p in lane.opp_cards if p > 3]
+
+
+def _silence_ongoing_here(g, li, inst):
+    for c in g.lanes[li].mine:
+        if c is not inst and c.d.has_ongoing:
+            c.silenced = True
+
+
+def _heimdall(g, li, inst):
+    e = _eng()
+    for j in (1, 2):
+        for c in [c for c in g.lanes[j].mine if c is not inst and c.revealed]:
+            e.move(g, c, j, j - 1)
+
+
+def _doctor_strange(g, li, inst):
+    e = _eng()
+    others = [(j, c) for j, lane in enumerate(g.lanes) if j != li for c in lane.mine if c.revealed]
+    if not others:
+        return
+    top = max(e.card_power_raw(g, j, c) for j, c in others)
+    for j, c in others:
+        if e.card_power_raw(g, j, c) == top:
+            e.move(g, c, j, li)
+
+
+def _iron_fist(g, li, inst):
+    g.iron_fist = g.turn
+
+
+def _jubilee(g, li, inst):
+    if g.deck:
+        _eng().add_card(g, li, g.deck.pop())
+
+
+def _token_here(name):
+    def on_reveal(g, li, inst):
+        _eng().add_card(g, li, name)
+    return on_reveal
+
+
+def _random_card_to_hand(g, li, inst):
+    _eng().add_to_hand(g, _token("Random card", 3, 4))
+
+
+def _mantis(g, li, inst):
+    if g.lanes[li].opp_played_this_turn > 0:
+        _random_card_to_hand(g, li, inst)
+
+
+def _copy_hand(g, li, inst):
+    for n in list(g.hand):
+        _eng().add_to_hand(g, n)
+
+
+def _switch_sides(g, li, inst):
+    lane = g.lanes[li]
+    if len(lane.opp_cards) < lane.capacity and inst in lane.mine:
+        lane.opp_cards.append(_eng().card_power_raw(g, li, inst))
+        lane.mine.remove(inst)
+
+
+def _flood(g, li, inst):
+    g.flooded = dict(getattr(g, "flooded", None) or {})
+    g.flooded[li] = g.turn + 1
+
+
+def _cost_up_next_turn(g, li, inst):
+    g.cost_up_turn = g.turn + 1
+
+
+def _nova(bonus):
+    def on_destroy(g, li, inst):
+        for lane in g.lanes:
+            for c in lane.mine:
+                if c.revealed:
+                    c.buff += bonus
+    return on_destroy
+
+
+def _replace_with(name):
+    def on_destroy(g, li, inst):
+        _eng().add_card(g, li, name)
+    return on_destroy
+
+
+def _return_free(g, li, inst):
+    e = _eng()
+    e.add_to_hand(g, e.restat(inst.name, cost=0))
+
+
+def _regenerate(bonus):
+    def at_random_spot(g, name, power):
+        e = _eng()
+        spots = [j for j in range(3) if len(g.lanes[j].mine) < g.lanes[j].capacity and not e.closed_lane(g, j)]
+        if spots:
+            e.add_card(g, e.rng_of(g).choice(spots), name, power)
+
+    def on_destroy(g, li, inst):
+        at_random_spot(g, inst.name, _eng().card_power_raw(g, li, inst) + bonus)
+
+    def on_discard(g, name):
+        from .cards import get_card
+        at_random_spot(g, name, get_card(name).power + bonus)
+    return dict(on_destroy=on_destroy, on_discard=on_discard)
+
+
+def _put_back(bonus):
+    def on_discard(g, name):
+        e = _eng()
+        e.add_to_hand(g, e.restat(name, dpower=bonus))
+    return on_discard
+
+
+def _two_free_copies(g, name):
+    e = _eng()
+    for _ in range(2):
+        e.add_to_hand(g, e.restat(name, cost=0))
+
+
+def _gain_on_move(bonus):
+    def on_move(g, src, dst, inst):
+        inst.buff += bonus
+    return on_move
+
+
+def _copy_at_old(g, src, dst, inst):
+    _eng().add_card(g, src, inst.name, _eng().card_power_raw(g, dst, inst))
+
+
+def _kraven(bonus):
+    def hook(g, li, inst, mover):
+        inst.buff += bonus
+    return hook
+
+
+def _weaken_opponent_cards(count, amount):
+    def on_reveal(g, li, inst):
+        g.opp_debuff = (getattr(g, "opp_debuff", None) or (0, amount))[0] + count, amount
+    return on_reveal
+
+
+def _opponent_costs_up(g, li, inst):
+    g.opp_cost_up_turn = g.turn + 1
+
+
 # Texts that don't change power in a way the engine models, but aren't worth a warning.
 _NO_POWER_EFFECT = [
     r"Starts in your opening hand\.",
-    r"Moveable once\.", r"Moveable\.", r"You can move this once\.", r"You can move this each turn\.",
+    r"Moveable once\.", r"Moveable\.?", r"You can move this once\.", r"You can move this each turn\.",
     r"(?:HULK SMASH!)?",
 ]
 
@@ -378,6 +647,83 @@ def parse_card(name, text, known_names=()):
          lambda m: dict(after_turn=_eot_unspent(int(m[1])))),
         (rf"End of Turn: Draw a card if you're winning here\. Otherwise, \+{N} Power\.",
          lambda m: dict(after_turn=_eot_unless_winning(int(m[1])))),
+        (r"On Reveal: Repeat the On Reveal abilities of other allies here\.",
+         lambda m: dict(on_reveal=_repeat_reveals)),
+        (rf"On Reveal: Add a {N}-Power (.+?) to another location\.",
+         lambda m: dict(on_reveal=_token_elsewhere(_token(m[2], 5, int(m[1])), int(m[1])))),
+        (rf"On Reveal: Give {N} other allies \+{N} Power\.",
+         lambda m: dict(on_reveal=_give_n_random(int(m[1]), int(m[2])))),
+        (rf"On Reveal: Give the top card of your deck \+{N} Power\.",
+         lambda m: dict(on_reveal=_buff_deck_top(int(m[1])))),
+        (rf"On Reveal: Give every card in your deck \+{N} Power\.",
+         lambda m: dict(on_reveal=_buff_deck_all(int(m[1])))),
+        (rf"On Reveal: Give all cards in your hand \+{N} Power\.",
+         lambda m: dict(on_reveal=_buff_hand_all(int(m[1])))),
+        (rf"On Reveal: Give the next card you play \+{N} Power\.",
+         lambda m: dict(on_reveal=_next_card_bonus(int(m[1])))),
+        (r"On Reveal: Merge this into another ally here\.", lambda m: dict(on_reveal=_merge)),
+        (r"On Reveal: Discard the rightmost card from your hand\.", lambda m: dict(on_reveal=_discard_pick("rightmost"))),
+        (r"On Reveal: Discard the card that costs the most from your hand\.", lambda m: dict(on_reveal=_discard_pick("most"))),
+        (r"On Reveal: Discard the card that costs the least from your hand\.", lambda m: dict(on_reveal=_discard_pick("least"))),
+        (r"On Reveal: Discard an odd-costed card from your hand\.", lambda m: dict(on_reveal=_discard_pick("odd"))),
+        (r"On Reveal: Discard a card from your hand\.", lambda m: dict(on_reveal=_discard_pick("random"))),
+        (r"On Reveal: Destroy other allies here\.", lambda m: dict(on_reveal=_destroy_others_here_plain)),
+        (r"On Reveal: Destroy a 1-Cost enemy here\.", lambda m: dict(on_reveal=_destroy_enemy_one_cost)),
+        (r"On Reveal: Destroy ALL 1-Cost cards\.", lambda m: dict(on_reveal=_destroy_all_one_cost)),
+        (r"On Reveal: Remove the abilities from all Ongoing cards here\.", lambda m: dict(on_reveal=_silence_ongoing_here)),
+        (r"On Reveal: Move other allies one location to the left\.", lambda m: dict(on_reveal=_heimdall)),
+        (r"On Reveal: Move the highest-Power other allies to this location\.", lambda m: dict(on_reveal=_doctor_strange)),
+        (r"On Reveal: After you play your next card, move it one location to the left\.",
+         lambda m: dict(on_reveal=_iron_fist)),
+        (r"On Reveal: Add the top card of your deck to this location\.", lambda m: dict(on_reveal=_jubilee)),
+        (r"On Reveal: Add a Rock to your side of this location\.", lambda m: dict(on_reveal=_token_here("Rock"))),
+        (r"On Reveal: Add a random card to your hand\.", lambda m: dict(on_reveal=_random_card_to_hand)),
+        (r"On Reveal: Draw a card from your opponent's deck\.", lambda m: dict(on_reveal=_random_card_to_hand)),
+        (r"On Reveal: Copy the card that costs the most from your opponent's hand into your hand\.",
+         lambda m: dict(on_reveal=_random_card_to_hand)),
+        (r"On Reveal: If your opponent played any cards here this turn, copy one of them into your hand\.",
+         lambda m: dict(on_reveal=_mantis)),
+        (r"On Reveal: Copy your hand\.", lambda m: dict(on_reveal=_copy_hand)),
+        (r"On Reveal: Switch sides\.", lambda m: dict(on_reveal=_switch_sides)),
+        (r"On Reveal: Flood this location\. Next turn is the last turn cards can be played here\.",
+         lambda m: dict(on_reveal=_flood)),
+        (r"On Reveal: Next turn, cards cost 1 more\.(?: \(maximum 6\))?", lambda m: dict(on_reveal=_cost_up_next_turn)),
+        (r"Ongoing: Can't be destroyed, moved, or have its Power reduced\.",
+         lambda m: dict(flags=frozenset({"indestructible", "immovable"}))),
+        (r"Ongoing: Cards here can't be destroyed\.", lambda m: dict(flags=frozenset({"armor"}))),
+        (r"Ongoing: On Reveal abilities won't happen here\.", lambda m: dict(flags=frozenset({"blocks_reveals"}))),
+        (r"Ongoing: Other allies' Ongoing effects here apply an additional time\.",
+         lambda m: dict(flags=frozenset({"onslaught"}))),
+        (r"Ongoing: Moving is the only way to add or remove a character from here\.",
+         lambda m: dict(flags=frozenset({"lockdown"}))),
+        (rf"Ongoing: If any of your locations are empty, \+{N} Power\.",
+         lambda m: dict(ongoing_card=_self(lambda g, li, src, k=int(m[1]): k if any(not l.mine for l in g.lanes) else 0))),
+        (rf"Ongoing: \+{N} Power for each time you discarded a card this game\.",
+         lambda m: dict(ongoing_card=_self(lambda g, li, src, k=int(m[1]): k * getattr(g, "discards", 0)))),
+        (rf"You can't play this after turn {N}\. Ongoing: You can't play cards here\.",
+         lambda m: dict(can_play=lambda g, li, t=int(m[1]): g.turn <= t, flags=frozenset({"blocks_my_plays"}))),
+        (r"End of Turn: Discard this from your hand\.", lambda m: dict(flags=frozenset({"discard_eot"}))),
+        (r"If you played a card last turn, you can't play this\.",
+         lambda m: dict(can_play=lambda g, li: getattr(g, "last_played", 0) == 0)),
+        (r"You always draw this card on turn 2, and not before\.", lambda m: dict(flags=frozenset({"turn2_draw"}))),
+        (rf"When Destroyed: Give allies \+{N} Power\.", lambda m: dict(on_destroy=_nova(int(m[1])))),
+        (r"When Destroyed: Replace this with (?:the )?(.+?)\.",
+         lambda m: dict(on_destroy=_replace_with(m[1])) if m[1] in known_names else None),
+        (r"When Destroyed: Return this to your hand\. It costs 0\.", lambda m: dict(on_destroy=_return_free)),
+        (rf"When Discarded or Destroyed: Regenerate this with \+{N} Power at a random location\.",
+         lambda m: _regenerate(int(m[1]))),
+        (rf"When Discarded: Put this back with \+{N} Power\.", lambda m: dict(on_discard=_put_back(int(m[1])))),
+        (r"When Discarded: Add two copies of this that cost 0 to your hand\.", lambda m: dict(on_discard=_two_free_copies)),
+        (rf"When this card moves, \+{N} Power\.", lambda m: dict(on_move=_gain_on_move(int(m[1])))),
+        (r"When this moves, add a copy to the old location\.", lambda m: dict(on_move=_copy_at_old)),
+        (rf"When a card moves here, this gains \+{N} Power\.", lambda m: dict(on_card_moved_here=_kraven(int(m[1])))),
+        (r"On Reveal: Pull Excalibur free to here\.", lambda m: dict(on_reveal=_token_here("Excalibur"))),
+        (r"When an ally is destroyed, this flies out of your hand or deck to replace it\.",
+         lambda m: dict(flags=frozenset({"angel"}))),
+        (rf"On Reveal: Afflict cards in your opponent's hand with -{N} Power\.",
+         lambda m: dict(on_reveal=_weaken_opponent_cards(4, int(m[1])))),
+        (r"On Reveal: Give a card in your opponent's hand \+1 Cost\.(?: \(maximum 6\))?",
+         lambda m: dict(on_reveal=_opponent_costs_up)),
         (rf"(?:End of Turn|After each turn): \+{N} Power\.", lambda m: dict(after_turn=_eot(int(m[1])))),
         (rf"After each turn, \+{N} Power\.", lambda m: dict(after_turn=_eot(int(m[1])))),
         (rf"After you play a card here, \+{N} Power\.", lambda m: dict(after_turn=_after_play_here(int(m[1])))),

@@ -37,6 +37,16 @@ class CardDef:
     lane_mult: Optional[Callable] = None
     # Extra play restriction: (g, li) -> bool
     can_play: Optional[Callable] = None
+    # When this card is destroyed: (g, li, inst); discarded from hand: (g, name);
+    # moves: (g, from_li, to_li, inst); another card moves to its location: (g, li, inst, mover)
+    on_destroy: Optional[Callable] = None
+    on_discard: Optional[Callable] = None
+    on_move: Optional[Callable] = None
+    on_card_moved_here: Optional[Callable] = None
+    # Simple rules: "indestructible", "immovable", "armor" (cards here can't be destroyed),
+    # "blocks_reveals" (Cosmo), "blocks_my_plays" (Ebony Maw), "lockdown" (Professor X),
+    # "onslaught", "discard_eot" (Black Cat), "turn2_draw" (Domino)
+    flags: frozenset = frozenset()
     verified: bool = False
     modelled: bool = True   # False: the text wasn't understood, so it's treated as no ability
     has_ongoing: bool = field(init=False, default=False)
