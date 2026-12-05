@@ -313,6 +313,7 @@ class Board:
     opp_power: list = field(default_factory=lambda: [None, None, None])
     my_cards: list = field(default_factory=lambda: [[], [], []])
     opp_cards: list = field(default_factory=lambda: [[], [], []])
+    opp_named: list = field(default_factory=lambda: [[], [], []])   # their cards' names, None if unknown
     hand: list = field(default_factory=list)  # dicts: name, cost, power, match
     problems: list = field(default_factory=list)
 
@@ -322,12 +323,14 @@ class Board:
             "turn": self.turn,
             "energy": self.energy if self.energy is not None else self.turn,
             "locations": self.locations,
-            "my_cards": [[{"name": c["name"], "power": c["power"], "played_turn": c.get("played_turn")}
+            "my_cards": [[{"name": c["name"], "power": c["power"], "played_turn": c.get("played_turn"),
+                           "moved": c.get("moved", 0)}
                           for c in lane] for lane in self.my_cards],
             "my_power": [p if p is not None else 0 for p in self.my_power],
             "opp_power": [p if p is not None else 0 for p in self.opp_power],
             "opp_count": [len(l) for l in self.opp_cards],
             "opp_cards": [[c for c in lane] for lane in self.opp_cards],
+            "opp_named": [list(lane) for lane in self.opp_named],
             "hand": [h["name"] for h in self.hand],
             "hand_stats": {h["name"]: (h["cost"], h["power"]) for h in self.hand},
             "deck_list": deck_list,
@@ -338,8 +341,10 @@ class Board:
         for i, nm in enumerate(("L", "M", "R")):
             loc = self.locations[i] or "?"
             mine = ", ".join(f"{c['name']} {c['power']}" for c in self.my_cards[i]) or "-"
-            lanes.append(f"{nm} {loc}: you {self.my_power[i]} ({mine}) vs {self.opp_power[i]} "
-                         f"({len(self.opp_cards[i])} cards)")
+            named = self.opp_named[i] if i < len(self.opp_named) else []
+            theirs = ", ".join(f"{(named[k] if k < len(named) and named[k] else '?')} {p}"
+                               for k, p in enumerate(self.opp_cards[i])) or "-"
+            lanes.append(f"{nm} {loc}: you {self.my_power[i]} ({mine}) vs {self.opp_power[i]} ({theirs})")
         hand = ", ".join(f"{h['name']} {h['cost']}/{h['power']}" for h in self.hand) or "-"
         lines = [f"Phase {self.phase} · turn {self.turn} · energy {self.energy}", *lanes, f"Hand: {hand}"]
         lines += [f"! {p}" for p in self.problems]
@@ -673,6 +678,47 @@ def _band_key(c: np.ndarray) -> bytes:
     return small.tobytes()
 
 
+# Where a board card's name sits relative to its Power badge
+MY_NAME_OFFSET = (-56, 163)
+OPP_NAME_OFFSET = (-56, 139)
+
+
+def _name_board_cards(b, board_text, opp_pos, deck_list):
+    """Names read off the board (the phone's text recognition) settle cards whose
+    art the reader doesn't know: yours and the opponent's."""
+    targets = []   # (side, lane, index, name x, name y)
+    for i in range(3):
+        for k, c in enumerate(b.my_cards[i]):
+            if "bx" in c:
+                targets.append(("me", i, k, c["bx"] + MY_NAME_OFFSET[0], c["by"] + MY_NAME_OFFSET[1]))
+    for i, k, bx, by in opp_pos:
+        targets.append(("opp", i, k, bx + OPP_NAME_OFFSET[0], by + OPP_NAME_OFFSET[1]))
+    if not targets:
+        return
+    texts = {}
+    for item in board_text:
+        try:
+            t, tx, ty = str(item.get("t", "")), float(item.get("x")), float(item.get("y"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        best = min(targets, key=lambda tg: abs(tg[3] - tx) + 2 * abs(tg[4] - ty))
+        if abs(best[3] - tx) <= 80 and abs(best[4] - ty) <= 45:
+            texts.setdefault(best[:3], []).append((ty, tx, t))
+    for (side, i, k), parts in texts.items():
+        text = " ".join(t for _, _, t in sorted(parts))
+        if side == "me":
+            c = b.my_cards[i][k]
+            nm, sim = card_by_name(text, None, c["power"], deck_list)
+            if nm and nm != c["name"] and (c["name"].startswith("Unknown") or sim >= 0.8):
+                c["name"] = nm
+                b.problems = [p for p in b.problems
+                              if not (p.startswith("didn't recognise one of your cards") and f"location {i + 1}" in p)]
+        else:
+            nm, sim = card_by_name(text, None, b.opp_cards[i][k], None)
+            if nm and sim >= 0.6:
+                b.opp_named[i][k] = nm
+
+
 def _check_card_powers(b, deck_stats):
     """Your cards' Power should add up to the location's total (location bonuses
     can only add to it). When the cards add up to clearly more, one was misread
@@ -703,7 +749,7 @@ def _check_card_powers(b, deck_stats):
 
 def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=None,
                read_location_text=True, deck_list=None, learn=True, location_names=None,
-               button_text=None, hand_text=None) -> Board:
+               button_text=None, hand_text=None, board_text=None) -> Board:
     """Read everything on screen. Pass the same ocr_cache dict between calls to
     skip re-reading location names that haven't changed. location_names: text
     already read from the three name bands by another OCR (the Android app uses
@@ -738,6 +784,7 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
         b.turn = min(6, b.energy)
         b.problems.append("couldn't read the turn number; assumed turn = energy")
 
+    opp_pos = []
     for i in range(3):
         b.opp_power[i], _ = read_badge(scr, "lane", *LANE_OPP[i])
         b.my_power[i], _ = read_badge(scr, "lane", *LANE_ME[i])
@@ -786,14 +833,20 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
             if nm is None or d > BOARD_DECK_MATCH_MAX:
                 nm = f"Unknown ({power})"
                 b.problems.append(f"didn't recognise one of your cards at location {i + 1}; treated as no ability")
-            b.my_cards[i].append({"name": nm, "power": power, "match": round(d, 1)})
+            b.my_cards[i].append({"name": nm, "power": power, "match": round(d, 1), "bx": bx, "by": by})
         for (sx, sy) in OPP_SLOTS[i]:
             hit = find_card_badge(scr, sx, sy)
             if not hit:
                 continue
             bx, by, power = hit
             b.opp_cards[i].append(power if power is not None else 0)
+            # Their card, if its art is one the reader knows
+            nm, d = identify(scr.crop_img(*board_art_box(bx, by)), "full", None)
+            b.opp_named[i].append(nm if nm is not None and d <= BOARD_MATCH_MAX else None)
+            opp_pos.append((i, len(b.opp_cards[i]) - 1, bx, by))
 
+    if board_text:
+        _name_board_cards(b, board_text, opp_pos, deck_list)
     _check_card_powers(b, deck_stats)
     b.hand, probs = read_hand(scr, allowed_cards, deck_stats, deck_list, learn, hand_text=hand_text)
     b.problems += probs

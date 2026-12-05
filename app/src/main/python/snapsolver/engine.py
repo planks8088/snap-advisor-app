@@ -157,6 +157,9 @@ def destroy(g, li, inst):
         return False
     if getattr(lane.ld, "no_destroy", False):
         return False
+    ofx = getattr(g, "ofx", None)
+    if ofx is not None and ofx.has(li, "armor"):
+        return False
     if inst.cost in (1, 6) and any(_flagged(ln, "caiera") for ln in g.lanes):
         return False
     pw = card_power_raw(g, li, inst)
@@ -209,6 +212,9 @@ def move(g, inst, src, dst):
     if _flagged(g.lanes[src], "lockdown") or _flagged(g.lanes[dst], "lockdown"):
         return False
     if g.lanes[src].ld.no_move or g.lanes[dst].ld.no_move:
+        return False
+    ofx = getattr(g, "ofx", None)
+    if ofx is not None and ofx.has(src, "no_my_move"):
         return False
     g.lanes[src].mine.remove(inst)
     g.lanes[dst].mine.append(inst)
@@ -266,6 +272,9 @@ def opp_afflict(g, li, idx, amount):
 
 def opp_destroy(g, li, idx):
     lane = g.lanes[li]
+    ofx = getattr(g, "ofx", None)
+    if ofx is not None and ofx.has(li, "armor"):
+        return None
     if 0 <= idx < len(lane.opp_cards):
         pw = lane.opp_cards.pop(idx)
         g.opp_destroyed = getattr(g, "opp_destroyed", 0) + 1
@@ -381,6 +390,22 @@ def _global(g):
 
 def powers(g):
     srcs = _sources(g)
+    if not srcs and getattr(g, "ofx", None) is None:
+        # Common case: no Ongoing cards and no location that changes Power.
+        for lane in g.lanes:
+            ld = lane.ld
+            if ld.card_bonus or ld.lane_bonus or ld.global_bonus:
+                break
+        else:
+            mine, theirs = [], []
+            for lane in g.lanes:
+                t = lane.my_offset
+                for c in lane.mine:
+                    if c.revealed:
+                        t += c.d.power + c.buff
+                mine.append(t)
+                theirs.append(sum(lane.opp_cards) + lane.opp_offset)
+            return mine, theirs
     sums, mults, theirs = [], [], []
     for li in range(3):
         s, mult = _my_sum_and_mult(g, li, srcs=srcs)
@@ -399,6 +424,16 @@ def powers(g):
         theirs = [theirs[i] + go[i] for i in range(3)]
     else:
         mine = [sums[i] * mults[i] for i in range(3)]
+    fx = getattr(g, "ofx", None)
+    if fx is not None:
+        for i, lane in enumerate(g.lanes):
+            n = len(lane.mine)
+            if fx.per_my_card[i]:
+                theirs[i] += fx.per_my_card[i] * (n - fx.my_count0[i])
+            if fx.lizard[i] and n >= lane.capacity and not fx.full0[i]:
+                theirs[i] += fx.lizard[i]
+            for v, lo, hi in fx.my_each[i]:
+                mine[i] += v * sum(1 for c in lane.mine if c.revealed and lo <= c.cost <= hi)
     if srcs and any("tribunal" in src.d.flags for _, src, _ in srcs):
         q, r = divmod(sum(mine), 3)          # The Living Tribunal splits your power evenly
         mine = [q + (1 if i < r else 0) for i in range(3)]
@@ -434,6 +469,10 @@ def _p2of3(p):
 def static_score(g, spread):
     """Quick estimate of P(win 2 of 3) from current margins; used to prune and for future turns."""
     mine, theirs = powers(g)
+    return _score_from(mine, theirs, spread)
+
+
+def _score_from(mine, theirs, spread):
     ps = [1.0 / (1.0 + math.exp(-(m - t) / spread)) for m, t in zip(mine, theirs)]
     return _p2of3(ps) + 1e-4 * (sum(mine) - sum(theirs))
 
@@ -489,6 +528,9 @@ def closed_lane(g, li):
     if flooded and li in flooded and g.turn > flooded[li]:
         return True
     if li in getattr(g, "dead", ()):
+        return True
+    fx = getattr(g, "ofx", None)
+    if fx is not None and fx.has(li, "lockdown"):
         return True
     return _flagged(g.lanes[li], "lockdown")
 
@@ -591,10 +633,38 @@ def _morag_order(g, play):
     return None
 
 
+def play_lines(play):
+    """One line per step: moves first ("Move Nightcrawler → Left"), then cards to play."""
+    moves = [f"Move {base_name(p[0])} → {LANE_NAMES[p[1]]}" for p in play if len(p) == 3]
+    cards = [f"{base_name(p[0])} → {LANE_NAMES[p[1]]}" for p in play if len(p) == 2]
+    return moves + cards
+
+
+def move_options(g, play):
+    """Moves you could make this turn alongside a play: ((name, to, from),) each."""
+    placing = [0, 0, 0]
+    for step in play:
+        if len(step) == 2:
+            placing[step[1]] += 1
+    out = []
+    for src, ln in enumerate(g.lanes):
+        for c in ln.mine:
+            if not (c.revealed and not c.silenced and c.moved < c.d.move_limit and c.turn_played < g.turn):
+                continue
+            for dst in range(3):
+                if dst == src or len(g.lanes[dst].mine) + placing[dst] >= g.lanes[dst].capacity:
+                    continue
+                gc = g.copy()
+                cc = next(x for x in gc.lanes[src].mine if x.name == c.name and x.order == c.order)
+                if move(gc, cc, src, dst):
+                    out.append(((c.name, dst, src),))
+    return out
+
+
 def describe_play(play):
     if not play:
         return "Pass (play nothing)"
-    parts = [f"{base_name(nm)} → {LANE_NAMES[li]}" for nm, li in play]
+    parts = play_lines(play)
     if len(parts) == 1:
         return parts[0]
     return ", then ".join(parts)
@@ -628,6 +698,9 @@ class OpponentModel:
             open_slots = [s if i == f else 0 for i, s in enumerate(open_slots)]
         for i, ln in enumerate(g.lanes):
             if (ln.ld.can_play and not ln.ld.can_play(g, i, None)) or closed_lane(g, i):
+                open_slots[i] = 0
+            ofx = getattr(g, "ofx", None)
+            if ofx is not None and ofx.has(i, "no_opp_play"):
                 open_slots[i] = 0
         if getattr(g, "cost_up_turn", None) == g.turn or getattr(g, "opp_cost_up_turn", None) == g.turn:
             E = max(0, E - 1)
@@ -779,6 +852,8 @@ def _place(g, nm, li):
 
 def _voluntary_moves(g):
     """Moveable cards: move one if it clearly helps (decided on the board as it stands)."""
+    if getattr(g, "no_auto_move_turn", None) == g.turn:
+        return   # this turn's moves were decided explicitly (the advice weighs them)
     movers = [(li, c) for li, ln in enumerate(g.lanes) for c in ln.mine
               if c.revealed and not c.silenced and c.moved < c.d.move_limit and g.turn > c.turn_played]
     if not movers:
@@ -818,7 +893,20 @@ def _reveal_times(g, li, inst):
 
 def play_turn(g, play, opp_rng, model):
     placed = []
-    for nm, li in play:
+    # Moves happen during your turn, before anything is revealed, so they're decided
+    # on the board as it stands (in simulated later turns, by a simple rule).
+    _voluntary_moves(g)
+    for step in play:   # moves you make this turn: (name, to, from)
+        if len(step) == 3:
+            nm, dst, src = step
+            inst = next((c for c in g.lanes[src].mine if c.name == nm and c.revealed
+                         and c.moved < c.d.move_limit and c.turn_played < g.turn), None)
+            if inst is not None and move(g, inst, src, dst):
+                inst.moved += 1
+    for step in play:
+        if len(step) != 2:
+            continue
+        nm, li = step
         p = _place(g, nm, li)
         if p is not None:
             placed.append(p)
@@ -839,9 +927,13 @@ def play_turn(g, play, opp_rng, model):
     lanes_diff, power_diff = _winning_lanes(g)
     i_first = lanes_diff > 0 or (lanes_diff == 0 and power_diff >= 0)
 
+    fx = getattr(g, "ofx", None)
+
     def opp_reveal():
         for li, pw in adds:
             if pw >= 0:
+                if fx is not None:
+                    pw = max(0, round(fx.adjust_add(li, pw)))
                 g.lanes[li].opp_cards.append(pw)
             else:
                 g.lanes[li].my_offset += pw
@@ -864,7 +956,8 @@ def play_turn(g, play, opp_rng, model):
         if li is None:
             continue
         ld = g.lanes[li].ld
-        blocked = ld.reveal_disabled or _flagged(g.lanes[li], "blocks_reveals") or inst.silenced
+        blocked = ld.reveal_disabled or _flagged(g.lanes[li], "blocks_reveals") or inst.silenced \
+            or (fx is not None and fx.has(li, "block_reveals"))
         reveal = inst.d.on_reveal
         if reveal and not blocked:
             for _ in range(_reveal_times(g, li, inst)):
@@ -883,7 +976,6 @@ def play_turn(g, play, opp_rng, model):
         g.lane_turns = tuple(g.turn if played_here[j] else t
                              for j, t in enumerate(getattr(g, "lane_turns", (0, 0, 0))))
     g.reveals_played = getattr(g, "reveals_played", 0) + sum(1 for _, c in placed if c.d.on_reveal)
-    _voluntary_moves(g)
     for li, lane in enumerate(g.lanes):
         for c in list(lane.mine):
             if c not in lane.mine or not c.revealed or c.silenced:
@@ -974,19 +1066,41 @@ def _try(g, nm, li):
     return gc
 
 
+def _costs_can_change(g):
+    """Anything that could make a card cost other than its printed Cost here and now."""
+    for ln in g.lanes:
+        if ln.ld.cost_delta or ln.ld.global_cost:
+            return True
+        for c in ln.mine:
+            if c.d.hand_cost:
+                return True
+    if getattr(g, "cost_up_turn", None) == g.turn or getattr(g, "wave", None) or \
+            getattr(g, "swan_until", -1) >= g.turn:
+        return True
+    return any(get_card(nm).cost_fn for nm in g.hand)
+
+
 def greedy_play(g):
     """Fast stand-in for your own future turns inside a simulation."""
     hand = g.hand
     n = len(hand)
-    costs = [min(cost_here(g, li, nm) for li in range(3)) for nm in hand]
+    if not n or g.energy <= 0 and not _costs_can_change(g):
+        return ()
+    if _costs_can_change(g):
+        costs = [min(cost_here(g, li, nm) for li in range(3)) for nm in hand]
+    else:
+        costs = [get_card(nm).cost for nm in hand]
     # What each card adds. For cards with abilities that depends on the board, so
     # measure it at the best location; otherwise use its Power.
     worth = []
     base = None
     spread = 2.5 + 0.5 * remaining_opp_energy(g)
     tried = {}   # (name, lane) -> static score of the board after playing it there
-    for nm in hand:
+    for k, nm in enumerate(hand):
         d = get_card(nm)
+        if costs[k] > g.energy:
+            worth.append(d.power)   # can't play it this turn anyway
+            continue
         if _special(d):
             if base is None:
                 m, t = powers(g)
@@ -1034,6 +1148,8 @@ def greedy_play(g):
     for nm in sorted(best, key=lambda x: -get_card(x).power):
         best_li, best_s = None, -1e9
         sp = _special(get_card(nm))
+        base = None if sp else powers(g)
+        srcs = None if sp else _sources(g)
         for li in range(3):
             if not can_play_here(g, li, nm, used[li]) or cost_here(g, li, nm) > energy:
                 continue
@@ -1042,10 +1158,15 @@ def greedy_play(g):
                 if s is None:
                     s = static_score(_try(g, nm, li), spread)
             else:
+                # A card with no abilities only adds its own Power where it lands
                 inst = CardInst(nm)
-                g.lanes[li].mine.append(inst)
-                s = static_score(g, spread)
-                g.lanes[li].mine.pop()
+                mine = list(base[0])
+                mult = 1
+                for sli, src, rep in srcs:
+                    if src.d.lane_mult:
+                        mult *= src.d.lane_mult(g, sli, src, li) ** rep
+                mine[li] += card_power_raw(g, li, inst, srcs) * mult
+                s = _score_from(mine, base[1], spread)
             if s > best_s:
                 best_li, best_s = li, s
         if best_li is not None:
@@ -1067,6 +1188,7 @@ def rollout(g0, play, seed, model):
     opp_rng = random.Random(seed + 7_919_000)
     deck_rng.shuffle(g.deck)
     g.rng = deck_rng  # for abilities with a random target
+    g.no_auto_move_turn = g.turn
     play_turn(g, play, opp_rng, model)
     while g.turn < g.last_turn:
         start_turn(g, deck_rng)
@@ -1118,6 +1240,7 @@ class Advice:
     notes: list = field(default_factory=list)
     seconds: float = 0.0
     turn: int = 6
+    why: list = field(default_factory=list)
 
     def shown(self, opt):
         """Win chance to show: the simulation's, pulled toward 50% early on (see honest)."""
@@ -1126,7 +1249,7 @@ class Advice:
     def short(self):
         """Fits in a phone notification."""
         p = round(100 * self.shown(self.best))
-        play = "\n".join(f"{base_name(nm)} → {LANE_NAMES[li]}" for nm, li in self.best.play) or "Pass"
+        play = "\n".join(play_lines(self.best.play)) or "Pass"
         if self.cubes == "RETREAT":
             return f"RETREAT · win ~{p}%\nIf you stay:\n{play}"
         return f"{play}\nWin ~{p}% · {self.cubes}"
@@ -1135,6 +1258,9 @@ class Advice:
         lines = [f"Best: {describe_play(self.best.play)}",
                  f"Win chance ~{round(100 * self.shown(self.best))}%",
                  f"Cubes: {self.cubes} ({self.cube_reason})"]
+        if self.why:
+            lines.append("Why:")
+            lines += [f"  {w}" for w in self.why]
         if len(self.ranked) > 1:
             lines.append("Other options:")
             for o in self.ranked[1:top]:
@@ -1216,6 +1342,10 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
 
     if g.turn <= 2:
         deep = min(deep, 200)  # early on, plays are close and a lot can still happen
+    if time_limit:
+        # On the phone time is short: look briefly at fewer plays and spend the
+        # rest on the few that matter.
+        prefilter, quick = min(prefilter, 25), min(quick, 40)
     plays = legal_plays(g)
     if len(plays) > prefilter:
         spread = 2.5 + 0.5 * remaining_opp_energy(g)
@@ -1236,6 +1366,16 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
             n = max(12, quick // 4)
         _run(g, o, model, 0, n)
     options.sort(key=lambda o: -o.score)
+
+    # Moving a Moveable card (Nightcrawler...) this turn, with each of the best plays
+    extra = []
+    for o in options[:4]:
+        for mv in move_options(g, o.play):
+            extra.append(Option(mv + o.play))
+    for o in extra:
+        _run(g, o, model, 0, max(12, quick // 2) if time_limit and time.time() - t0 > 0.5 * time_limit else quick)
+    if extra:
+        options = sorted(options + extra, key=lambda o: -o.score)
 
     # The best few get more games, in rounds; a play that's clearly behind the
     # leader stops early, so obvious decisions finish fast.
@@ -1268,7 +1408,45 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
     ranked = finalists + dropped + options[keep:]
     best = ranked[0]
     cubes, why = cube_advice(g, best)
-    return Advice(best, ranked, cubes, why, notes, time.time() - t0, turn=g.turn)
+    adv = Advice(best, ranked, cubes, why, notes, time.time() - t0, turn=g.turn)
+    try:
+        adv.why = explain(g, best.play, ranked)
+    except Exception:
+        adv.why = []
+    return adv
+
+
+def explain(g, play, ranked=()):
+    """Short reasons: what the play does to each location before the opponent's
+    cards this turn, the abilities that matter, and how it compares."""
+    out = []
+    gc = g.copy()
+    gc.rng = random.Random(0)
+    gc.no_auto_move_turn = gc.turn
+    m0, t0 = powers(g)
+    play_turn(gc, play, None, None)
+    m1, t1 = powers(gc)
+    for li in range(3):
+        if m1[li] != m0[li] or t1[li] != t0[li]:
+            lead = m1[li] - t1[li]
+            state = "ahead by %d" % lead if lead > 0 else ("level" if lead == 0 else "behind by %d" % -lead)
+            out.append(f"{LANE_NAMES[li]}: you {m0[li]} → {m1[li]} vs their {t1[li]} ({state}, before their cards this turn)")
+    won = sum(1 for i in range(3) if m1[i] > t1[i])
+    out.append(f"You'd lead {won} of 3 locations before they reveal.")
+    for step in play:
+        d = get_card(step[0])
+        text = (d.text or "").strip()
+        if len(step) == 3:
+            out.append(f"{base_name(step[0])} moves now; it can't later if it's Moveable once.")
+        elif text and any(k in text for k in ("On Reveal", "Ongoing", "End of Turn", "Activate")):
+            out.append(f"{base_name(step[0])}: {text if len(text) <= 90 else text[:87] + '...'}")
+    others = [o for o in ranked if o.play != play]
+    if others:
+        best_other = others[0]
+        gap = round(100 * (best_other.score - ranked[0].score)) if ranked and ranked[0].play == play else None
+        if gap is not None:
+            out.append(f"Next best, {describe_play(best_other.play)}, wins about {-gap}% less often in the simulations.")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1300,7 +1478,8 @@ def game_from_state(s: dict, notes=None) -> Game:
         mine = []
         for c in raw[i]:
             nm = c if isinstance(c, str) else c["name"]
-            inst = CardInst(nm, turn_played=(c.get("played_turn") or 0) if isinstance(c, dict) else 0)
+            inst = CardInst(nm, turn_played=(c.get("played_turn") or 0) if isinstance(c, dict) else 0,
+                            moved=(c.get("moved") or 0) if isinstance(c, dict) else 0)
             mine.append(inst)
         lanes.append(Lane(loc=s.get("locations", [None] * 3)[i], mine=mine, opp_cards=opp_cards[i]))
 
@@ -1335,6 +1514,14 @@ def game_from_state(s: dict, notes=None) -> Game:
                     inst.pending = 1
                     if not played:
                         notes.append(f"Assumed the Hawkeye at {LANE_NAMES[i]} was played last turn.")
+
+    # The opponent's recognised cards: their Ongoing effects become rules.
+    from .opponent import build, describe, known_deck_note
+    g.ofx = build(s.get("opp_named"), g.lanes)
+    if g.ofx is not None:
+        for line in (describe(g.ofx), known_deck_note(g.ofx)):
+            if line:
+                notes.append(line)
 
     # Line the model up with what the screen shows. Anything it can't explain
     # (opponent effects, unknown locations) becomes a fixed offset. A few

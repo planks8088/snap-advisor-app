@@ -2,6 +2,7 @@ package com.snapadvisor
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -22,6 +23,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
 import org.json.JSONArray
 
 class MainActivity : Activity() {
@@ -102,6 +105,11 @@ class MainActivity : Activity() {
             }
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
+        root.addView(Button(this).apply {
+            text = "Track record"
+            setOnClickListener { showTrackRecord() }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
         root.addView(CheckBox(this).apply {
             text = "Save a screenshot at the start of each turn (in Pictures/SnapAdvisor) " +
                 "so you can send them to improve the screen reading"
@@ -123,6 +131,22 @@ class MainActivity : Activity() {
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
         }
+    }
+
+    /** How the win chances it showed compared with your results. */
+    private fun showTrackRecord() {
+        val text = try {
+            if (!Python.isStarted()) Python.start(AndroidPlatform(this))
+            Python.getInstance().getModule("bridge")
+                .callAttr("track_record", filesDir.absolutePath).toString()
+        } catch (e: Throwable) {
+            "Couldn't read the track record: $e"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Track record")
+            .setMessage(text)
+            .setPositiveButton("OK", null)
+            .show()
     }
 
     override fun onResume() {

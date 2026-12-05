@@ -28,7 +28,7 @@ def start(files_dir, deck_json):
         deck=deck,
         stats={n: (get_card(n).cost, get_card(n).power) for n in list(CARDS) + deck},
         session=Session(deck, model, Calibration(os.path.join(files_dir, "calibration.json")),
-                        time_limit=2.0),
+                        time_limit=2.5, deck_file=os.path.join(files_dir, "seen_decks.json")),
         last=None,
     )
     return "\n".join(status)
@@ -44,15 +44,26 @@ def analyze(jpeg_path, names_json, stable=False, progress=None):
         img = Image.open(jpeg_path)
         img.load()
         names = json.loads(names_json) if names_json else None
-        button = hand_text = None
+        button = hand_text = board_text = None
         if names and len(names) > 4:   # 5th entry: names on the cards in hand, with positions
             hand_text = names[4] if isinstance(names[4], list) else None
+        if names and len(names) > 5:   # 6th entry: names on the board's cards
+            board_text = names[5] if isinstance(names[5], list) else None
         if names and len(names) > 3:   # 4th entry: the End Turn button's text
             button, names = names[3], names[:3]
         board = read_board(img, deck_stats=_state["stats"], deck_list=_state["deck"],
-                           location_names=names, button_text=button, hand_text=hand_text)
+                           location_names=names, button_text=button, hand_text=hand_text,
+                           board_text=board_text)
         state, adv = _state["session"].feed(board, assume_stable=bool(stable))
         out = {"state": state, "turn": board.turn, "phase": board.phase}
+        sess = _state["session"]
+        if state == "game_over" and sess.deck_update:
+            added, removed = sess.deck_update
+            sess.deck_update = None
+            _set_deck(sess.deck)
+            out["deck"] = sess.deck
+            out["deck_note"] = "Deck updated: " + ", ".join(
+                ["+" + n for n in added] + ["−" + n for n in removed])
         if state == "advice":
             out["short"] = adv.short() + f"\n(turn {board.turn}, {board.energy} energy)"
             out["long"] = adv.long() + "\n\nWhat I read:\n" + board.summary()
@@ -60,6 +71,23 @@ def analyze(jpeg_path, names_json, stable=False, progress=None):
         return json.dumps(out)
     except Exception:
         return json.dumps({"state": "error", "error": traceback.format_exc()[-1500:]})
+
+
+def _set_deck(deck):
+    """The session learned your deck: use it for reading cards too."""
+    from snapsolver.cards import get_card
+    _state["deck"] = list(deck)
+    for n in deck:
+        _state["stats"][n] = (get_card(n).cost, get_card(n).power)
+
+
+def track_record(files_dir):
+    """Text for the Track record screen."""
+    try:
+        from snapsolver.session import track_record as tr
+        return tr(os.path.join(files_dir, "calibration.json"))
+    except Exception:
+        return "Couldn't read the track record:\n" + traceback.format_exc()[-600:]
 
 
 # ---------------------------------------------------------------------------

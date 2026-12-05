@@ -197,7 +197,21 @@ class CaptureService : Service() {
                             saveForTraining(frameFile, out.optInt("turn", 0))
                         }
                     }
-                    "game_over" -> overlay?.setStatus("Match over\nwatching…")
+                    "game_over" -> {
+                        val deck = out.optJSONArray("deck")
+                        if (deck != null && deck.length() > 0) {
+                            // Learned from the match: cards you played that weren't in your list
+                            val names = (0 until deck.length()).joinToString("\n") { deck.getString(it) }
+                            getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).edit()
+                                .putString(MainActivity.KEY_DECK, names)
+                                .putBoolean(DeckBuilderActivity.KEY_DECK_CHANGED, true).apply()
+                            overlay?.setAdvice("Match over\n" + out.optString("deck_note"),
+                                out.optString("deck_note") + "\n\nThe app updated your deck list from the " +
+                                    "cards you played. Change it on the app's main screen if it's wrong.")
+                        } else {
+                            overlay?.setStatus("Match over\nwatching…")
+                        }
+                    }
                     "error" -> {
                         Log.e(TAG, out.optString("error"))
                         overlay?.setAdvice("Error\n(tap)", out.optString("error"))
@@ -280,6 +294,7 @@ class CaptureService : Service() {
         }
         names.put(readButton(frame, s, dy))
         names.put(readHandNames(frame, s, dy))
+        names.put(readLines(frame, s, dy, 430f, 1730f))   // names on board cards, both sides
         return names.toString()
     }
 
@@ -288,11 +303,14 @@ class CaptureService : Service() {
      * layout the Python side uses), so a card can be recognised even when it isn't
      * in your deck list or its art hasn't been seen before.
      */
-    private fun readHandNames(frame: Bitmap, s: Float, dy: Float): JSONArray {
+    private fun readHandNames(frame: Bitmap, s: Float, dy: Float): JSONArray =
+        readLines(frame, s, dy, 1890f, 2085f)
+
+    /** Text lines in a horizontal band of the screen, with their centres in 1080-wide layout units. */
+    private fun readLines(frame: Bitmap, s: Float, dy: Float, top: Float, bottom: Float): JSONArray {
         val out = JSONArray()
-        val top = 1890f
         val y0 = ((top + dy) * s).toInt().coerceAtLeast(0)
-        val y1 = ((2085 + dy) * s).toInt().coerceAtMost(frame.height)
+        val y1 = ((bottom + dy) * s).toInt().coerceAtMost(frame.height)
         if (y1 <= y0) return out
         val band = Bitmap.createBitmap(frame, 0, y0, frame.width, y1 - y0)
         try {

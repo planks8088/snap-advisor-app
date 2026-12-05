@@ -64,12 +64,17 @@ class Calibration:
                              p_skip=model.p_skip, p_burst=model.p_burst, p_disrupt=model.p_disrupt,
                              focus=model.focus)
 
-    def record(self, predicted, won):
-        """predicted: average win chance given during the match; won: 1, 0.5 or 0."""
+    def record(self, predicted, won, shown=None, last=None):
+        """predicted: average win chance the simulations gave during the match (it tunes
+        the opponent); shown / last: the average and final-turn chances shown to you
+        (for the track record); won: 1, 0.5 or 0."""
         residual = won - predicted
         self.mult = min(MULT_MAX, max(MULT_MIN, self.mult * math.exp(-0.1 * residual)))
         self.games += 1
-        self.history = (self.history + [[round(predicted, 3), won]])[-50:]
+        entry = [round(predicted, 3), won]
+        if shown is not None:
+            entry += [round(shown, 3), round(last if last is not None else shown, 3)]
+        self.history = (self.history + [entry])[-50:]
         try:
             with open(self.path, "w") as f:
                 json.dump({"mult": round(self.mult, 4), "games": self.games, "history": self.history}, f)
@@ -103,9 +108,11 @@ def _last_turn(board):
 
 
 class Session:
-    def __init__(self, deck, model, calibration=None, time_limit=None):
+    def __init__(self, deck, model, calibration=None, time_limit=None, deck_file=None):
         self.deck = deck
         self.time_limit = time_limit
+        self.deck_file = deck_file      # where the cards seen in recent matches are kept
+        self.deck_update = None         # (added, removed) after a match changed the deck
         self.base_model = model
         self.calibration = calibration
         self.model = calibration.adjust(model) if calibration else model
@@ -116,6 +123,10 @@ class Session:
         self.advised_turn = None
         self.played_turn = {}
         self.prev_turn_cards = None
+        self.seen = set()        # your cards seen this match
+        self.prev_lanes = None   # card name -> location, last turn
+        self.moved = {}          # card name -> times you moved it
+        self.played_by_name = {}
         self.raw_turn = None     # turn digit as read on the previous turn
         self.turn = None         # turn we worked out it is
         self.predictions = []    # (turn, win chance) given this match
@@ -171,6 +182,58 @@ class Session:
         more_energy = energy is not None and sig[1] is not None and energy > sig[1]
         return cards == sig[2] and (hand > sig[0] or more_energy)
 
+    def _note_seen(self, board):
+        """Your own cards seen this match (for learning your deck)."""
+        from .cards import base_name
+        from .extra import is_created
+        for n in [h["name"] for h in board.hand] + [c["name"] for lane in board.my_cards for c in lane]:
+            b = base_name(n)
+            if not b.startswith("Unknown") and not is_created(b):
+                self.seen.add(b)
+
+    def _learn_deck(self):
+        """After a match: cards you played that aren't in your deck list replace deck-list
+        cards you haven't drawn in your last few matches."""
+        self.deck_update = None
+        if self.deck_file is None or not self.seen:
+            return
+        hist = []
+        try:
+            with open(self.deck_file) as f:
+                hist = json.load(f).get("matches", [])
+        except (OSError, ValueError):
+            pass
+        hist = (hist + [sorted(self.seen)])[-6:]
+        try:
+            with open(self.deck_file, "w") as f:
+                json.dump({"matches": hist}, f)
+        except OSError:
+            pass
+        deck = list(self.deck)
+        new = [n for n in sorted(self.seen) if n not in deck]
+        if not new:
+            return
+        recent = [set(m) for m in hist[-3:]]
+        def last_seen(n):
+            for k, m in enumerate(reversed(hist)):
+                if n in m:
+                    return k
+            return 99
+        spare = sorted([n for n in deck if not any(n in m for m in recent)], key=lambda n: -last_seen(n))
+        removed, added = [], []
+        for n in new:
+            if len(deck) < 12:
+                deck.append(n)
+                added.append(n)
+            elif spare:
+                out = spare.pop(0)
+                deck[deck.index(out)] = n
+                removed.append(out)
+                added.append(n)
+        if added:
+            self.deck = deck
+            self.deck_update = (added, removed)
+
     def _not_in_deck(self, board):
         """Cards you have that aren't in the deck list you entered (created cards aside)."""
         from .cards import base_name
@@ -194,10 +257,15 @@ class Session:
             was_playing = self.advised_turn is not None
             if was_playing and self.calibration is not None:
                 won = outcome_from_board(board)
-                later = [p for t, p in self.predictions if t >= 3] or [p for _, p in self.predictions]
+                later = [(t, p) for t, p in self.predictions if t >= 3] or list(self.predictions)
                 if won is not None and later:
-                    self.calibration.record(sum(later) / len(later), won)
+                    from .engine import honest
+                    shown = [honest(p, t) for t, p in later]
+                    self.calibration.record(sum(p for _, p in later) / len(later), won,
+                                            shown=sum(shown) / len(shown), last=shown[-1])
                     self.model = self.calibration.adjust(self.base_model)
+            if was_playing:
+                self._learn_deck()
             self.reset()
             return ("game_over" if was_playing else "waiting"), None
         if board.phase != "my_turn" or (board.turn is None and not board.final):
@@ -217,17 +285,31 @@ class Session:
 
         # Cards that weren't there at the start of last turn were played last turn.
         # (Not knowable for the first turn seen, e.g. when started mid-match.)
+        # Each card is in your deck once, so a card that's now at another location moved.
+        lanes_now = {}
+        for i, lane in enumerate(board.my_cards):
+            for c in lane:
+                lanes_now.setdefault(c["name"], i)
+        prev = self.prev_lanes or {}
+        for nm, i in lanes_now.items():
+            if nm in prev and prev[nm] != i and not nm.startswith("Unknown"):
+                self.moved[nm] = self.moved.get(nm, 0) + 1
         now = {(i, j, c["name"]) for i, lane in enumerate(board.my_cards) for j, c in enumerate(lane)}
         if self.prev_turn_cards is not None:
             for k in now - self.prev_turn_cards:
-                self.played_turn.setdefault(k, board.turn - 1)
+                if k[2] not in prev:   # new on the board, not just moved
+                    self.played_turn.setdefault(k, board.turn - 1)
+                    self.played_by_name.setdefault(k[2], board.turn - 1)
         self.prev_turn_cards = now
+        self.prev_lanes = lanes_now
         for i, lane in enumerate(board.my_cards):
             for j, c in enumerate(lane):
-                c["played_turn"] = self.played_turn.get((i, j, c["name"]))
+                c["played_turn"] = self.played_turn.get((i, j, c["name"]), self.played_by_name.get(c["name"]))
+                c["moved"] = self.moved.get(c["name"], 0)
 
         self.advised_turn = board.turn
         self.advised_sig = self._sig(board)
+        self._note_seen(board)
         if getattr(self, "on_think", None):
             try:
                 self.on_think(f"Thinking…\n(turn {board.turn}, {board.energy} energy)")
@@ -243,3 +325,43 @@ class Session:
         adv = advise(g, model=self.model, notes=notes, time_limit=self.time_limit)
         self.predictions.append((board.turn, adv.best.score))
         return "advice", adv
+
+
+def track_record(path):
+    """How the chances shown compared with your results, from the calibration file."""
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return "No matches recorded yet. Play with the advisor running; each finished match is added here."
+    hist = [h for h in d.get("history", []) if len(h) >= 2]
+    if not hist:
+        return "No matches recorded yet."
+    n = len(hist)
+    wins = sum(1 for h in hist if h[1] == 1)
+    draws = sum(1 for h in hist if h[1] == 0.5)
+    lines = [f"Last {n} matches with the advisor: {wins} won, {n - wins - draws} lost"
+             + (f", {draws} drawn" if draws else "") + "."]
+    final = [(h[3], h[1]) for h in hist if len(h) >= 4]
+    if final:
+        lines.append("")
+        lines.append("Win chance it showed on the last turn, and how those matches went:")
+        for lo, hi, label in ((0.8, 1.01, "80% or more"), (0.6, 0.8, "60-79%"), (0.4, 0.6, "40-59%"),
+                              (0.0, 0.4, "under 40%")):
+            grp = [w for p, w in final if lo <= p < hi]
+            if grp:
+                won = sum(1 for w in grp if w == 1)
+                lines.append(f"  said {label}: won {won} of {len(grp)}")
+        avg_said = sum(p for p, _ in final) / len(final)
+        avg_won = sum(w for _, w in final) / len(final)
+        lines.append(f"On average it said {round(100 * avg_said)}% and you won {round(100 * avg_won)}%.")
+        if len(final) < 10:
+            lines.append("(Too few matches to judge yet; this gets meaningful after 20 or so.)")
+    else:
+        lines.append("Matches from before this version don't have the shown chances; new ones will.")
+    mult = float(d.get("mult", 1.0))
+    if abs(mult - 1) >= 0.03:
+        lines.append("")
+        lines.append(f"From your results it treats opponents as {abs(round(100 * (mult - 1)))}% "
+                     f"{'stronger' if mult > 1 else 'weaker'} than its default.")
+    return "\n".join(lines)
