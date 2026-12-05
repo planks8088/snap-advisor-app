@@ -57,11 +57,32 @@ HAND_BADGE_Y = 1772         # cost badges sit around here (cards are fanned a li
 # Image helpers
 # ---------------------------------------------------------------------------
 
+def strip_reading_panel(img: Image.Image) -> Image.Image:
+    """Screenshots the app saves have what it read printed in a white panel below the
+    game: cut it off (the game picture keeps the phone's own shape above it)."""
+    w, h = img.size
+    a = np.asarray(img.convert("L").resize((max(1, w // 8), max(1, h // 8))))
+    rows = a.mean(axis=1)
+    if rows[-1] < 225:
+        return img
+    k = len(rows) - 1
+    while k > 0 and rows[k - 1] >= 200:   # climb the white panel
+        k -= 1
+    cut = k * 8
+    if cut < h * 0.6 or h - cut < 40:
+        return img
+    # the panel starts where the dark game picture ends
+    sub = np.asarray(img.convert("L").crop((0, max(0, cut - 16), w, min(h, cut + 16)))).mean(axis=1)
+    edge = max(0, cut - 16) + int(np.argmax(sub >= 200)) if (sub >= 200).any() else cut
+    return img.crop((0, 0, w, edge))
+
+
 class Screen:
     """A screenshot with coordinates in the 1080x2316 reference frame."""
 
     def __init__(self, img: Image.Image):
         img = img.convert("RGB")
+        img = strip_reading_panel(img)
         self.scale = img.width / REF_W
         if abs(self.scale - 1) > 0.01:
             img = img.resize((REF_W, round(img.height / self.scale)), Image.BILINEAR)
@@ -247,7 +268,9 @@ def find_card_badge(scr: Screen, cx, cy):
 # ---------------------------------------------------------------------------
 
 _art = None
-USER_ART_FILE = os.path.join(os.environ.get("SNAP_DATA_DIR") or DATA, "art_learned.npz")
+# v2: art learned only from names read off the cards. (Earlier versions also learned from
+# cost and power alone, which taught wrong names when the deck list was out of date.)
+USER_ART_FILE = os.path.join(os.environ.get("SNAP_DATA_DIR") or DATA, "art_learned_v2.npz")
 
 
 def _art_lib():
@@ -502,7 +525,7 @@ TOKENS = ["Rock", "Squirrel", "Sentinel", "DoomBot", "Broodling", "Demon", "Dron
 HAND_PITCH = 228            # spacing of cards in a 4-card hand
 HAND_MATCH_MAX = 0.72       # art distance above which a hand card counts as unrecognised
 BOARD_MATCH_MAX = 0.8
-BOARD_DECK_MATCH_MAX = 0.9
+BOARD_DECK_MATCH_MAX = 0.78
 HAND_CENTRE_COST_X = 450.5  # cost-badge x of the middle of the hand
 
 
@@ -714,7 +737,22 @@ def _find_hand_layout(scr, hint=None):
     return [], []
 
 
-def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand_text=None):
+def _hand_tokens(deck_list, location_names):
+    """Created cards that can be in your hand now: ones a location in play or a card in
+    your deck makes (named in its text). Others aren't guessed from cost and power alone."""
+    from .cards import get_card
+    from .locations import get_location
+    texts = []
+    for n in location_names or []:
+        if n:
+            texts.append(get_location(n).text or "")
+    for n in deck_list or []:
+        texts.append(get_card(n).text or "")
+    blob = " ".join(texts).lower()
+    return [t for t in TOKENS if t.lower() in blob]
+
+
+def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand_text=None, locations=None):
     """Find the cards in hand.
 
     The hand's size is found from where cards and their cost and power badges are
@@ -723,10 +761,10 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
     any doubt. When a card is recognised for sure the reader learns its art.
     """
     problems = []
-    hint = None
-    if hand_text:
-        hint = len([t for t in hand_text if isinstance(t, dict) and len(_norm(str(t.get("t", "")))) >= 3]) or None
-    slots, reads = _find_hand_layout(scr, hint)
+    # (The number of names the phone read isn't used to guess the hand's size: logos can be
+    # missed or split over two lines, and a smaller hand's spots line up with some of a
+    # bigger hand's cards, so a wrong guess would drop cards.)
+    slots, reads = _find_hand_layout(scr)
     if not slots and card_in_hand_at(scr, HAND_CENTRE_COST_X):
         problems.append("couldn't make out the cards in hand")
     _, _, names = _art_lib()
@@ -745,6 +783,11 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
                              part="left", allowed=allowed)
         if nm is not None and d <= HAND_MATCH_MAX:
             base = deck_stats.get(nm) or (get_card_stats(nm))
+            if base and cost is not None and cc >= 0.8 and abs(cost - base[0]) > 2:
+                # The cost is clear and far from that card's: the art match is wrong
+                # (it would make a cheap card look unplayable). Name it another way.
+                nm, base = None, None
+        if nm is not None and d <= HAND_MATCH_MAX:
             if base:
                 # A misread cost would make the advice suggest cards you can't afford, so
                 # only believe a number that differs from the card's own when it's read clearly.
@@ -762,6 +805,7 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
 
     from .cards import get_card
     taken = {c["name"] for c in cards}
+    hand_tokens = _hand_tokens(deck_list, locations)
 
     def fits(n, cost, power):
         d = get_card(n)
@@ -775,13 +819,12 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
         cands = [n for n in (deck_list or []) if n not in taken and fits(n, cost, power)]
         if not cands:
             # Cards that locations and abilities create (Rocks from Subterranea, etc.)
-            cands = [n for n in TOKENS if fits(n, cost, power)] if cost is not None and power is not None else []
+            # (only tokens something in play makes: Pizza Place's slices, a deck card's token)
+            cands = [n for n in hand_tokens if fits(n, cost, power)] if cost is not None and power is not None else []
         shown = f"{'?' if cost is None else cost}/{'?' if power is None else power}"
         if len(cands) == 1:
             nm = cands[0]
-            notes[x] = None
-            if cost is not None and power is not None:
-                learnable.add(x)
+            notes[x] = None   # (its art is learned only if the name on the card agrees)
         elif cands:
             nm = cands[0]
             notes[x] = f"a {shown} card in hand could be {' or '.join(cands)}; assumed {nm}"
@@ -813,7 +856,7 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
             learnable.add(c["x"])
             continue
         guessed = c["x"] in notes   # named from cost and power, not from its art
-        if not guessed and sim < 0.8:
+        if not guessed and (sim < 0.8 or name_similarity(text, c["name"]) >= 0.6):
             continue   # the art said otherwise and the name isn't clear enough to overrule it
         d = get_card(nm)
         c["name"] = nm
@@ -825,7 +868,8 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
         learnable.add(c["x"])
 
     for c in cards:
-        if learn and c["x"] in learnable and c["name"] != "?" and not c["name"].startswith("Unknown"):
+        if learn and c["x"] in learnable and c["name"] != "?" and not c["name"].startswith("Unknown") \
+                and not (c.get("match") is not None and c["match"] <= 0.45):   # already known well
             learn_art(c["name"], scr.crop_img(*boxes[c["x"]]))
     problems += [p for p in notes.values() if p]
     cards = [c for c in cards if c["name"] != "?"]
@@ -868,7 +912,8 @@ def _name_board_cards(b, board_text, opp_pos, deck_list):
         if side == "me":
             c = b.my_cards[i][k]
             nm, sim = card_by_name(text, None, c["power"], deck_list)
-            if nm and nm != c["name"] and (c["name"].startswith("Unknown") or sim >= 0.8):
+            fits_now = not c["name"].startswith("Unknown") and name_similarity(text, c["name"]) >= 0.6
+            if nm and nm != c["name"] and not fits_now and (c["name"].startswith("Unknown") or sim >= 0.8):
                 c["name"] = nm
                 b.problems = [p for p in b.problems
                               if not (p.startswith("didn't recognise one of your cards") and f"location {i + 1}" in p)]
@@ -1128,6 +1173,7 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
         _name_board_cards(b, board_text, opp_pos, deck_list)
     _check_card_powers(b, deck_stats)
     _reconcile_lanes(b)
-    b.hand, probs = read_hand(scr, allowed_cards, deck_stats, deck_list, learn, hand_text=hand_text)
+    b.hand, probs = read_hand(scr, allowed_cards, deck_stats, deck_list, learn, hand_text=hand_text,
+                              locations=b.locations)
     b.problems += probs
     return b

@@ -56,6 +56,7 @@ def analyze(jpeg_path, names_json, stable=False, progress=None):
                            board_text=board_text)
         state, adv = _state["session"].feed(board, assume_stable=bool(stable))
         out = {"state": state, "turn": board.turn, "phase": board.phase}
+        out["debug"] = _debug_text(board, adv, button, names, hand_text, board_text)
         sess = _state["session"]
         if state == "game_over" and sess.deck_update:
             added, removed = sess.deck_update
@@ -71,6 +72,27 @@ def analyze(jpeg_path, names_json, stable=False, progress=None):
         return json.dumps(out)
     except Exception:
         return json.dumps({"state": "error", "error": traceback.format_exc()[-1500:]})
+
+
+def _debug_text(board, adv, button, names, hand_text, board_text):
+    """What the phone read and advised, printed under saved screenshots so a bad
+    reading can be seen from the picture alone."""
+    def lines(items):
+        out = []
+        for it in items or []:
+            try:
+                out.append(f"{it.get('t')}@{int(float(it.get('x')))},{int(float(it.get('y')))}")
+            except (TypeError, ValueError, AttributeError):
+                pass
+        return out
+    parts = []
+    if adv is not None:
+        parts.append("Advice: " + adv.short().replace("\n", " / "))
+    parts.append(board.summary())
+    parts.append(f"Text read: button {button!r} · locations {list(names or [])!r}")
+    parts.append("Hand names: " + (", ".join(lines(hand_text)) or "none"))
+    parts.append("Board names: " + (", ".join(lines(board_text)) or "none"))
+    return "\n".join(parts)
 
 
 def _set_deck(deck):

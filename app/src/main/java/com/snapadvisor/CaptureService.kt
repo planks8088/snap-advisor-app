@@ -9,6 +9,11 @@ import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
@@ -215,7 +220,7 @@ class CaptureService : Service() {
                         overlay?.setAdvice(out.optString("short"), out.optString("long"))
                         if (getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
                                 .getBoolean(MainActivity.KEY_SAVE_SHOTS, false)) {
-                            saveForTraining(frameFile, out.optInt("turn", 0))
+                            saveForTraining(frameFile, out.optInt("turn", 0), out.optString("debug"))
                         }
                     }
                     "game_over" -> {
@@ -246,8 +251,18 @@ class CaptureService : Service() {
         }
     }
 
-    /** Copy a frame into Pictures/SnapAdvisor, where you can find and share it. */
-    private fun saveForTraining(frame: File, turn: Int) {
+    /**
+     * Copy a frame into Pictures/SnapAdvisor, where you can find and share it. What the
+     * advisor read and advised is printed in a panel under the game's picture, so a
+     * screenshot sent for checking shows how it was understood.
+     */
+    private fun saveForTraining(frame: File, turn: Int, debug: String = "") {
+        val file = if (debug.isBlank()) frame else try {
+            withReadingPanel(frame, debug)
+        } catch (e: Throwable) {
+            Log.e(TAG, "couldn't add the reading panel", e)
+            frame
+        }
         try {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, "snap_turn${turn}_${System.currentTimeMillis()}.jpg")
@@ -257,10 +272,42 @@ class CaptureService : Service() {
                 }
             }
             val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
-            contentResolver.openOutputStream(uri)?.use { out -> frame.inputStream().use { it.copyTo(out) } }
+            contentResolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
         } catch (e: Throwable) {
             Log.e(TAG, "couldn't save screenshot", e)
         }
+    }
+
+    /** The frame with the reading written in a white panel below it. */
+    private fun withReadingPanel(frame: File, text: String): File {
+        val img = BitmapFactory.decodeFile(frame.absolutePath) ?: return frame
+        val s = img.width / 1080f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 26f * s
+            typeface = Typeface.MONOSPACE
+        }
+        // wrap long lines to the picture's width
+        val maxChars = ((img.width - 24 * s) / paint.measureText("M")).toInt().coerceAtLeast(20)
+        val lines = text.split("\n").flatMap { line ->
+            if (line.length <= maxChars) listOf(line) else line.chunked(maxChars)
+        }
+        val lineH = 32f * s
+        val panel = (lines.size * lineH + 24 * s).toInt()
+        val out = Bitmap.createBitmap(img.width, img.height + panel, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        c.drawColor(Color.WHITE)
+        c.drawBitmap(img, 0f, 0f, null)
+        var y = img.height + 12 * s + 26f * s
+        for (line in lines) {
+            c.drawText(line, 12 * s, y, paint)
+            y += lineH
+        }
+        img.recycle()
+        val f = File(cacheDir, "frame_read.jpg")
+        FileOutputStream(f).use { out.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+        out.recycle()
+        return f
     }
 
     /** The latest screen frame, cropped to the screen size (rows can be padded). */
