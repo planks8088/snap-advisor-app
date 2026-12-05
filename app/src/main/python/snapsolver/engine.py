@@ -1357,55 +1357,54 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
         scored.sort(key=lambda x: -x[0])
         plays = [p for _, p in scored[:prefilter]]
 
-    # With a time limit (the phone), spend at most about half of it on the first look
-    # at every play, then shorten the first look for the rest.
+    # Successive halving: every play gets a short look, the better half gets twice as
+    # many games, and so on, so the time goes to the plays that could be best. All plays
+    # replay the same simulated games (same seeds), so they're compared on equal luck.
     options = [Option(p) for p in plays]
+    n = 16 if time_limit else max(16, quick // 2)
     for o in options:
-        n = quick
-        if time_limit and time.time() - t0 > 0.5 * time_limit:
-            n = max(12, quick // 4)
         _run(g, o, model, 0, n)
     options.sort(key=lambda o: -o.score)
-
     # Moving a Moveable card (Nightcrawler...) this turn, with each of the best plays
     extra = []
     for o in options[:4]:
         for mv in move_options(g, o.play):
             extra.append(Option(mv + o.play))
     for o in extra:
-        _run(g, o, model, 0, max(12, quick // 2) if time_limit and time.time() - t0 > 0.5 * time_limit else quick)
-    if extra:
-        options = sorted(options + extra, key=lambda o: -o.score)
+        _run(g, o, model, 0, n)
+    options = sorted(options + extra, key=lambda o: -o.score)
 
-    # The best few get more games, in rounds; a play that's clearly behind the
-    # leader stops early, so obvious decisions finish fast.
-    finalists = options[:keep]
+    alive = list(options)
     dropped = []
-    done = quick
-    while done < deep and len(finalists) > 1:
+    target = n
+    while len(alive) > 1 and target < deep:
         if time_limit and time.time() - t0 > time_limit:
             break
-        step = min(100, deep - done)
-        if time_limit:   # keep a round within the time left
-            spent = time.time() - t0
-            per_game = spent / max(1, sum(o.n for o in options))
-            left = time_limit - spent
-            step = max(20, min(step, int(left / max(per_game, 1e-6) / len(finalists))))
-        for o in finalists:
-            _run(g, o, model, o.n, o.n + step)
-        done += step
-        finalists.sort(key=lambda o: -o.score)
-        lead = finalists[0]
-        se = math.sqrt(max(lead.score * (1 - lead.score), 0.04) / lead.n)
-        keep_now = [lead] + [o for o in finalists[1:] if lead.score - o.score <= 3.5 * se]
-        dropped += [o for o in finalists if o not in keep_now]
-        finalists = keep_now
-    if len(finalists) == 1 and finalists[0].n < min(deep, 200) and not (
+        keep_n = max(2, (len(alive) + 1) // 2)
+        dropped += alive[keep_n:]
+        alive = alive[:keep_n]
+        target = min(deep, target * 2)
+        for o in alive:
+            if time_limit and time.time() - t0 > time_limit:
+                break
+            _run(g, o, model, o.n, target)
+        alive.sort(key=lambda o: -o.score)
+        lead = alive[0]
+        se = math.sqrt(max(lead.score * (1 - lead.score), 0.04) / max(1, lead.n))
+        if len(alive) == 2 and lead.score - alive[1].score > 4 * se:
+            break   # clear winner
+    # Whatever time is left goes to the last two, so the pick between them is sure.
+    while time_limit and len(alive) > 1 and time.time() - t0 < time_limit and alive[0].n < 4 * deep:
+        for o in alive[:2]:
+            _run(g, o, model, o.n, o.n + 50)
+        alive.sort(key=lambda o: -o.score)
+    if len(alive) == 1 and alive[0].n < min(deep, 200) and not (
             time_limit and time.time() - t0 > time_limit):
-        _run(g, finalists[0], model, finalists[0].n, min(deep, 200))
+        _run(g, alive[0], model, alive[0].n, min(deep, 200))
+    finalists = alive
     finalists.sort(key=lambda o: (-o.score, -o.n))
-    dropped.sort(key=lambda o: -o.score)
-    ranked = finalists + dropped + options[keep:]
+    dropped.sort(key=lambda o: (-o.n, -o.score))
+    ranked = finalists + dropped
     best = ranked[0]
     cubes, why = cube_advice(g, best)
     adv = Advice(best, ranked, cubes, why, notes, time.time() - t0, turn=g.turn)

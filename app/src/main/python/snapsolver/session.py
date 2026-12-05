@@ -6,6 +6,7 @@ answers once per turn, on the first board that has held still for two frames.
 from __future__ import annotations
 
 import json
+import re
 import math
 import os
 
@@ -107,6 +108,19 @@ def _last_turn(board):
     return max([6] + [get_location(n).last_turn or 6 for n in board.locations if n])
 
 
+def _lasting(name):
+    """Does this card's ability still matter once it's on the board (Ongoing, end of
+    turn, Activate, moving...)? Unknown cards: assume not (only their Power is known)."""
+    if name.startswith("Unknown"):
+        return False
+    from .cards import get_card
+    d = get_card(name)
+    hooks = ("after_turn", "ongoing_card", "ongoing_lane", "ongoing_opp", "lane_mult", "activate",
+             "on_play_other", "start_of_turn", "end_of_game", "on_destroy", "on_move",
+             "on_card_moved_here", "on_ally_destroyed", "hand_cost", "on_draw")
+    return any(getattr(d, h, None) for h in hooks) or getattr(d, "move_limit", 0) or "move" in (d.text or "").lower()
+
+
 class Session:
     def __init__(self, deck, model, calibration=None, time_limit=None, deck_file=None):
         self.deck = deck
@@ -123,6 +137,8 @@ class Session:
         self.advised_turn = None
         self.played_turn = {}
         self.prev_turn_cards = None
+        self.prev_hand = None    # your hand at the last advice (card names)
+        self.prev_board = None   # your cards at the last advice: [[(name, power)] per location]
         self.seen = set()        # your cards seen this match
         self.seen_board = {}     # card -> readings it was seen among your played cards
         self.seen_hand = {}      # card -> readings it was seen in your hand
@@ -295,6 +311,8 @@ class Session:
         if board.turn == self.advised_turn and not self._grew(board):
             return "waiting", None
 
+        self._name_from_hand(board)
+
         # Cards that weren't there at the start of last turn were played last turn.
         # (Not knowable for the first turn seen, e.g. when started mid-match.)
         # Each card is in your deck once, so a card that's now at another location moved.
@@ -336,7 +354,111 @@ class Session:
         g = game_from_state(board.to_state(self.deck), notes=notes)
         adv = advise(g, model=self.model, notes=notes, time_limit=self.time_limit)
         self.predictions.append((board.turn, adv.best.score))
+        adv.doubts = self._doubts(board, extra, adv)
+        adv.close = (len(adv.ranked) > 1 and adv.ranked[0].score - adv.ranked[1].score < 0.03
+                     and adv.ranked[1].play != adv.ranked[0].play)
         return "advice", adv
+
+    def _name_from_hand(self, board):
+        """Name your cards on the board that the reader couldn't recognise, from what it
+        knew at the last advice: a card where the same card was (same place, same Power);
+        a card that's gone from where it was (it moved here); or a card that left your
+        hand (you played it). If none fits, an effect made it (a Squirrel, a Pizza Slice).
+        A card stays in doubt only if its name matters from now on: if every name it
+        could have has no lasting ability, its Power on screen is all that counts."""
+        from collections import Counter
+        from .cards import base_name, get_card
+        hand_now = Counter(base_name(h["name"]) for h in board.hand)
+        maybe_before = getattr(self, "prev_maybe", {})   # hand guesses: name -> other names it could be
+        prev = self.prev_board
+        unknown = lambda c: c["name"].startswith("Unknown") and not c.get("hidden")
+        resolved = Counter()
+        settled = set()   # (location, position) of unrecognised cards that needn't be doubted
+        if prev is not None:
+            todo = []
+            # 1. Same place, same Power: the same card as last time (named or not).
+            for i, lane in enumerate(board.my_cards):
+                for k, c in enumerate(lane):
+                    if not unknown(c):
+                        continue
+                    if k < len(prev[i]) and prev[i][k][1] == c["power"]:
+                        name, was_settled = prev[i][k][0], prev[i][k][2]
+                        if not name.startswith("Unknown"):
+                            c["name"] = name
+                        if not name.startswith("Unknown") or was_settled:
+                            resolved[i] += 1
+                            settled.add((i, k))
+                        continue
+                    todo.append((i, k, c))
+            now = Counter(c["name"] for lane in board.my_cards for c in lane)
+            before = Counter(n for lane in prev for n, _, _ in lane)
+            # 2. Known cards gone from where they were: moved (or destroyed).
+            gone = [(n, p) for lane in prev for n, p, _ in lane
+                    if not n.startswith("Unknown") and now[n] < before[n]]
+            # 3. Cards that left your hand, less those recognised as newly played.
+            left = (self.prev_hand - hand_now) if self.prev_hand is not None else Counter()
+            left = left - Counter({n: max(0, now[n] - before[n]) for n in now})
+            # Clear matches first (moved with the same Power, or played with its own Power),
+            # then whatever is left over.
+            for strict in (True, False):
+                for i, k, c in list(todo):
+                    moved = [n for n, p in gone if p == c["power"]]
+                    played = sorted(set(left.elements()))
+                    exact = [n for n in played if get_card(n).power == c["power"]]
+                    pick = None
+                    if len(set(moved)) == 1:
+                        pick = moved[0]
+                        gone.remove(next(x for x in gone if x[0] == pick))
+                    elif not moved and len(exact) == 1:
+                        pick = exact[0]
+                    elif not strict and not moved and len(played) == 1:
+                        pick = played[0]
+                    if pick:
+                        if not pick.startswith("Unknown"):
+                            c["name"] = pick
+                        if left[pick] > 0:
+                            left[pick] -= 1
+                        todo.remove((i, k, c))
+                        if any(_lasting(n) for n in maybe_before.get(pick, ())):
+                            continue   # it was only a guess in hand, and the guess matters
+                        resolved[i] += 1
+                        settled.add((i, k))
+                    elif not strict:
+                        cands = moved + played + [n for n, _ in gone]
+                        if all(not _lasting(n) for n in cands):
+                            # made by an effect (no candidates), or every candidate is just Power
+                            todo.remove((i, k, c))
+                            resolved[i] += 1
+                            settled.add((i, k))
+        if resolved:
+            kept = []
+            for p in board.problems:
+                m = re.search(r"didn't recognise one of your cards at location (\d)", p)
+                if m and resolved[int(m.group(1)) - 1] > 0:
+                    resolved[int(m.group(1)) - 1] -= 1
+                    continue
+                kept.append(p)
+            board.problems = kept
+        self.prev_hand = hand_now
+        self.prev_maybe = {base_name(h["name"]): h["maybe"] for h in board.hand if h.get("maybe")}
+        self.prev_board = [[(c["name"], c["power"], (i, k) in settled or not unknown(c))
+                            for k, c in enumerate(lane)] for i, lane in enumerate(board.my_cards)]
+
+    def _doubts(self, board, not_in_deck, adv):
+        """Anything that could make this advice wrong, in a few words; empty when the
+        reading is clear, adds up and every card and location in play is modelled."""
+        from .vision import doubts_from
+        out = doubts_from(board)
+        if not_in_deck:
+            out.append("deck list out of date (" + ", ".join(not_in_deck[:3]) + ")")
+        for n in adv.notes:
+            m = re.match(r"(?:Left|Middle|Right) location '(.+?)'", n)
+            if m and ("isn't modelled" in n or "isn't one I know" in n):
+                out.append(f"{m.group(1)} not modelled")
+            m = re.match(r"(.+?)'s ability isn't modelled", n)
+            if m:
+                out.append(f"{m.group(1)} not modelled")
+        return out
 
 
 def track_record(path):

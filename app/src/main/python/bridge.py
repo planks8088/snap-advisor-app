@@ -28,7 +28,7 @@ def start(files_dir, deck_json):
         deck=deck,
         stats={n: (get_card(n).cost, get_card(n).power) for n in list(CARDS) + deck},
         session=Session(deck, model, Calibration(os.path.join(files_dir, "calibration.json")),
-                        time_limit=4.0, deck_file=os.path.join(files_dir, "seen_decks.json")),
+                        time_limit=6.0, deck_file=os.path.join(files_dir, "seen_decks.json")),
         last=None,
     )
     return "\n".join(status)
@@ -66,8 +66,21 @@ def analyze(jpeg_path, names_json, stable=False, progress=None):
             out["deck_note"] = "Deck updated: " + ", ".join(
                 ["+" + n for n in added] + ["−" + n for n in removed])
         if state == "advice":
-            out["short"] = adv.short() + f"\n(turn {board.turn}, {board.energy} energy)"
-            out["long"] = adv.long() + "\n\nWhat I read:\n" + board.summary()
+            doubts = list(getattr(adv, "doubts", []) or [])
+            head = ""
+            if doubts:
+                # Not safe to follow blindly: say what to check, first thing in the bubble.
+                head = "⚠ CHECK: " + doubts[0] + (f" (+{len(doubts) - 1} more)" if len(doubts) > 1 else "") + "\n"
+            sure = "" if doubts else " ✓"
+            out["short"] = head + adv.short() + f"\n(turn {board.turn}, {board.energy} energy){sure}"
+            if doubts:
+                top = "Not sure about: " + "; ".join(doubts) + ".\nCheck these on screen before following the advice.\n\n"
+            else:
+                top = "✓ Reading checks out: every card and number was read clearly and adds up.\n\n"
+            if getattr(adv, "close", False):
+                top += "Close call: the next option below is about as good.\n\n"
+            out["long"] = top + adv.long() + "\n\nWhat I read:\n" + board.summary()
+            out["doubts"] = doubts
             _state["last"] = out
         return json.dumps(out)
     except Exception:
@@ -88,6 +101,7 @@ def _debug_text(board, adv, button, names, hand_text, board_text):
     parts = []
     if adv is not None:
         parts.append("Advice: " + adv.short().replace("\n", " / "))
+        parts.append("Doubts: " + ("; ".join(getattr(adv, "doubts", []) or []) or "none"))
     parts.append(board.summary())
     parts.append(f"Text read: button {button!r} · locations {list(names or [])!r}")
     parts.append("Hand names: " + (", ".join(lines(hand_text)) or "none"))

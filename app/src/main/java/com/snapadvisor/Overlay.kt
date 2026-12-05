@@ -23,6 +23,8 @@ import kotlin.math.abs
  * advisor pauses reading, and the details close by themselves after a while.
  */
 class Overlay(private val ctx: Context) {
+    private val PURPLE = 0xFF8A5CFF.toInt()
+
     private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val main = Handler(Looper.getMainLooper())
     private val density = ctx.resources.displayMetrics.density
@@ -59,7 +61,7 @@ class Overlay(private val ctx: Context) {
         background = GradientDrawable().apply {
             setColor(0xEE1B1036.toInt())
             cornerRadius = 12 * density
-            setStroke((2 * density).toInt(), 0xFF8A5CFF.toInt())
+            setStroke((2 * density).toInt(), PURPLE)
         }
         text = shortText
     }
@@ -141,13 +143,20 @@ class Overlay(private val ctx: Context) {
     fun setAdvice(short: String, long: String) = main.post {
         shortText = short
         longText = long
+        // Green edge: the reading checks out, safe to follow. Amber: check what it says first.
+        frame(if (short.startsWith("⚠")) 0xFFFFA000.toInt() else if (short.contains("✓")) 0xFF2ECC71.toInt() else PURPLE)
         collapse()
     }
 
     fun setStatus(text: String) = main.post {
         shortText = text
         longText = ""
+        frame(PURPLE)
         collapse()
+    }
+
+    private fun frame(color: Int) {
+        (view.background as? GradientDrawable)?.setStroke((3 * density).toInt(), color)
     }
 
     fun remove() = main.post {

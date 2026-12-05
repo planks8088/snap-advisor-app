@@ -57,6 +57,43 @@ HAND_BADGE_Y = 1772         # cost badges sit around here (cards are fanned a li
 # Image helpers
 # ---------------------------------------------------------------------------
 
+_LANE = ["Left", "Middle", "Right"]
+
+
+def doubts_from(b) -> list:
+    """The reader's problems that could change the advice, said in a few words. No doubts
+    means every number and card it relies on was read clearly and adds up."""
+    out = []
+    def add(t):
+        if t not in out:
+            out.append(t)
+    for p in b.problems:
+        m = re.search(r"location (\d)", p)
+        where = _LANE[int(m.group(1)) - 1] if m else ""
+        if "couldn't make out the cards in hand" in p:
+            add("couldn't read your hand")
+        elif "more cards than I could read" in p:
+            add("hand may have more cards")
+        elif "couldn't read a card in hand" in p:
+            add("a card in hand unreadable")
+        elif "card in hand could be" in p:
+            add("hand: " + p.split("card in hand could be")[0].replace("a ", "", 1).strip()
+                + " card could be " + p.split("could be")[1].split(";")[0].strip())
+        elif "didn't recognise a" in p and "in hand" in p:
+            add("unknown card in hand")
+        elif "one of your cards" in p and "hidden" in p:
+            add(f"one of your cards at {where} hidden")
+        elif "didn't recognise one of your cards" in p:
+            add(f"one of your cards at {where} unknown")
+        elif "read energy as" in p or "energy read as" in p:
+            add("energy unclear")
+        elif "couldn't read power at" in p:
+            add(f"{where} total unreadable")
+    if b.energy is not None and b.energy_conf < 0.6 and b.phase == "my_turn":
+        add("energy unclear")
+    return out
+
+
 def strip_reading_panel(img: Image.Image) -> Image.Image:
     """Screenshots the app saves have what it read printed in a white panel below the
     game: cut it off (the game picture keeps the phone's own shape above it)."""
@@ -400,6 +437,7 @@ class Board:
     energy_conf: float = 0.0
     final: bool = False             # the End Turn button says "FINAL TURN" instead of "t/6"
     final_guess: bool = False       # ...worked out from the button's picture, not its text
+    doubts: list = field(default_factory=list)   # what might be misread, in a few words
     locations: list = field(default_factory=lambda: [None, None, None])
     location_text: list = field(default_factory=lambda: ["", "", ""])
     my_power: list = field(default_factory=lambda: [None, None, None])
@@ -767,6 +805,12 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
     slots, reads = _find_hand_layout(scr)
     if not slots and card_in_hand_at(scr, HAND_CENTRE_COST_X):
         problems.append("couldn't make out the cards in hand")
+    if 0 < len(slots) <= 4:
+        # Up to 4 cards sit centred with space on both sides: a card there means more cards.
+        for cx in (slots[0][0] - HAND_PITCH, slots[-1][0] + HAND_PITCH):
+            if 0 <= cx <= REF_W - 60 and _card_at(scr, cx, HAND_BADGE_Y, 1.0):
+                problems.append("your hand may have more cards than I could read")
+                break
     _, _, names = _art_lib()
     cards = []
     unknown = []   # (x, cost, power) of cards the art didn't recognise
@@ -837,7 +881,8 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
         if nm != "?" and (cost is None or power is None):
             cost, power = get_card(nm).cost, get_card(nm).power
         taken.add(nm)
-        cards.append({"name": nm, "cost": cost, "power": power, "match": None, "x": x})
+        cards.append({"name": nm, "cost": cost, "power": power, "match": None, "x": x,
+                      "maybe": list(cands) if len(cands) > 1 else None})
     cards.sort(key=lambda c: c["x"])
 
     # The name on the card settles cards the reader wasn't sure of, and cards that
@@ -853,6 +898,7 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
             continue
         if nm == c["name"]:   # the name confirms the guess
             notes[c["x"]] = None
+            c["maybe"] = None
             learnable.add(c["x"])
             continue
         guessed = c["x"] in notes   # named from cost and power, not from its art
@@ -860,6 +906,7 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
             continue   # the art said otherwise and the name isn't clear enough to overrule it
         d = get_card(nm)
         c["name"] = nm
+        c["maybe"] = None
         if c["cost"] is None or abs(c["cost"] - d.cost) > 2:
             c["cost"] = d.cost
         if c["power"] is None:
@@ -1176,4 +1223,5 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
     b.hand, probs = read_hand(scr, allowed_cards, deck_stats, deck_list, learn, hand_text=hand_text,
                               locations=b.locations)
     b.problems += probs
+    b.doubts = doubts_from(b)
     return b
