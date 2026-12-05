@@ -182,7 +182,7 @@ def destroy(g, li, inst):
 
 
 def discard(g, name):
-    if name not in g.hand:
+    if name not in g.hand or any(ln.ld.no_discard for ln in g.lanes):
         return False
     g.hand.remove(name)
     g.discards = getattr(g, "discards", 0) + 1
@@ -208,11 +208,15 @@ def move(g, inst, src, dst):
         return False
     if _flagged(g.lanes[src], "lockdown") or _flagged(g.lanes[dst], "lockdown"):
         return False
+    if g.lanes[src].ld.no_move or g.lanes[dst].ld.no_move:
+        return False
     g.lanes[src].mine.remove(inst)
     g.lanes[dst].mine.append(inst)
     g.moves = getattr(g, "moves", 0) + 1
     g.last_move_turn = g.turn
     g.moved_log = getattr(g, "moved_log", ()) + ((g.turn, inst.order, src),)
+    if g.lanes[dst].ld.on_move_here:
+        g.lanes[dst].ld.on_move_here(g, dst, inst)
     if inst.d.on_move and not inst.silenced:
         inst.d.on_move(g, src, dst, inst)
     for c in list(g.lanes[dst].mine):
@@ -405,14 +409,18 @@ def result(g):
     """1 = win, 0.5 = draw, 0 = loss, by Snap's rules (2 of 3 locations, then total power)."""
     mine, theirs = powers(g)
     won = lost = 0
+    sm = st = 0
     for li, (m, t) in enumerate(zip(mine, theirs)):
+        if g.lanes[li].ld.no_count:       # Cancun: Power here doesn't count
+            continue
+        sm += m
+        st += t
         if g.lanes[li].ld.reverse_win:
             m, t = t, m
         won += m > t
         lost += t > m
     if won != lost:
         return 1.0 if won > lost else 0.0
-    sm, st = sum(mine), sum(theirs)
     if sm != st:
         return 1.0 if sm > st else 0.0
     return 0.5
@@ -446,6 +454,9 @@ def cost_here(g, li, name):
     d = get_card(name)
     if d.cost_fn:
         c += d.cost_fn(g, name)
+    for j, ln in enumerate(g.lanes):        # Elysium, Utopia, Titan...
+        if ln.ld.global_cost:
+            c += ln.ld.global_cost(g, j, name)
     for ln in g.lanes:                      # Sera, Quinjet...
         for src in ln.mine:
             if src.d.hand_cost and src.revealed and not src.silenced:
@@ -466,6 +477,9 @@ def _cost_tail(g, c):
 
 def max_plays(g):
     """Electro: only one card a turn."""
+    for j, ln in enumerate(g.lanes):                  # Parker Industries: the turn it's revealed
+        if "parker" in ln.ld.flags and g.turn == j + 1:
+            return 1
     return 1 if any(_flagged(ln, "one_card") for ln in g.lanes) else 99
 
 
@@ -549,6 +563,9 @@ def legal_plays(g, maximal_only=True):
     else:
         out = [p[0] for p in plays]
 
+    if any("morag" in ln.ld.flags for ln in g.lanes):
+        out = [p for p in (_morag_order(g, p) for p in out) if p is not None]
+
     # Order matters when two or more cards have On Reveal abilities.
     expanded = []
     seen_all = set()
@@ -559,7 +576,19 @@ def legal_plays(g, maximal_only=True):
             if perm not in seen_all:
                 seen_all.add(perm)
                 expanded.append(perm)
+    if any("morag" in ln.ld.flags for ln in g.lanes):
+        expanded = [p for p in expanded if not p or "morag" not in g.lanes[p[0][1]].ld.flags]
     return expanded or [()]
+
+
+def _morag_order(g, play):
+    """Morag: your first card each turn can't be played there. Put another card first."""
+    if not play or "morag" not in g.lanes[play[0][1]].ld.flags:
+        return play
+    for k, (nm, li) in enumerate(play):
+        if "morag" not in g.lanes[li].ld.flags:
+            return (play[k],) + play[:k] + play[k + 1:]
+    return None
 
 
 def describe_play(play):
@@ -828,6 +857,13 @@ def play_turn(g, play, opp_rng, model):
         ld = g.lanes[li].ld
         if ld.on_play:
             ld.on_play(g, li, inst)
+        for j, ln in enumerate(g.lanes):     # Asteroid M
+            if ln.ld.on_play_any and inst in g.lanes[li].mine:
+                ln.ld.on_play_any(g, j, li, inst)
+        li = next((j for j, ln in enumerate(g.lanes) if inst in ln.mine), None)
+        if li is None:
+            continue
+        ld = g.lanes[li].ld
         blocked = ld.reveal_disabled or _flagged(g.lanes[li], "blocks_reveals") or inst.silenced
         reveal = inst.d.on_reveal
         if reveal and not blocked:
@@ -843,6 +879,9 @@ def play_turn(g, play, opp_rng, model):
         opp_reveal()
 
     g.played_names = tuple(inst.name for _, inst in placed)
+    if any(played_here):
+        g.lane_turns = tuple(g.turn if played_here[j] else t
+                             for j, t in enumerate(getattr(g, "lane_turns", (0, 0, 0))))
     g.reveals_played = getattr(g, "reveals_played", 0) + sum(1 for _, c in placed if c.d.on_reveal)
     _voluntary_moves(g)
     for li, lane in enumerate(g.lanes):
@@ -895,6 +934,9 @@ def start_turn(g, deck_rng):
                             for ln in g.lanes)
     g.energy += getattr(g, "max_bonus", 0) + sum(d for t, d in getattr(g, "energy_mods", ()) if t == g.turn)
     g.energy = max(0, g.energy)
+    for j, ln in enumerate(g.lanes):            # locations: Castle Blackstone, Reed's Lab...
+        if ln.ld.start_of_turn:
+            ln.ld.start_of_turn(g, j)
     for j, ln in enumerate(g.lanes):            # Start of Turn abilities
         for c in list(ln.mine):
             if c.revealed and not c.silenced and c.d.start_of_turn and c in ln.mine:
@@ -1013,7 +1055,10 @@ def greedy_play(g):
             play.append((nm, best_li))
     for nm, li in reversed(play):
         g.lanes[li].mine.pop()
-    return tuple(play)
+    play = tuple(play)
+    if play and any("morag" in ln.ld.flags for ln in g.lanes):
+        play = _morag_order(g, play) or tuple(p for p in play if "morag" not in g.lanes[p[1]].ld.flags)
+    return play
 
 
 def rollout(g0, play, seed, model):
@@ -1031,6 +1076,9 @@ def rollout(g0, play, seed, model):
 
 
 def end_game(g):
+    for j, ln in enumerate(g.lanes):            # Yashida Base
+        if ln.ld.end_of_game:
+            ln.ld.end_of_game(g, j)
     for j, ln in enumerate(g.lanes):            # Captain Marvel, Dracula...
         for c in list(ln.mine):
             if c.revealed and not c.silenced and c.d.end_of_game and c in ln.mine:
@@ -1118,7 +1166,8 @@ def cube_advice(g, opt):
     ev_stay = (pw - pl) * final
     ev_retreat = -stake
     late = g.turn >= g.last_turn - 1 or g.opp_snapped
-    if late and score < 0.25 and ev_retreat > ev_stay + 0.05 * stake:
+    no_retreat = g.turn > 5 and any("no_late_retreat" in ln.ld.flags for ln in g.lanes)
+    if late and not no_retreat and score < 0.25 and ev_retreat > ev_stay + 0.05 * stake:
         return "RETREAT", f"staying averages {ev_stay:+.1f} cubes vs {ev_retreat:+.0f} for retreating"
     if not g.i_snapped and score >= 0.65:
         return "SNAP", "you're a clear favourite"

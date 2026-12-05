@@ -2545,3 +2545,5 @@ def _aunt_may(g, li, inst, n):
 
 
 reg("Aunt May", after_turn=_aunt_may)
+reg("Vibranium", flags=frozenset({"indestructible"}))
+reg("Djinn", on_reveal=lambda g, li, i: E.energy_next(g, 2))

@@ -42,6 +42,18 @@ class LocationDef:
     energy_on_turn: Optional[dict] = None
     end_of_turn: Optional[Callable] = None   # (g, li) -> None
     energy_bonus: int = 0
+    # More hooks (see extra_locations.py)
+    start_of_turn: Optional[Callable] = None   # (g, li) after you draw and get Energy
+    global_cost: Optional[Callable] = None     # (g, li, card_name) -> cost change anywhere
+    on_move_here: Optional[Callable] = None    # (g, li, inst) your card moved here
+    on_play_any: Optional[Callable] = None     # (g, li, played_li, inst) you played a card anywhere
+    end_of_game: Optional[Callable] = None     # (g, li)
+    no_destroy: bool = False                   # cards here can't be destroyed
+    no_move: bool = False                      # cards here can't move
+    no_discard: bool = False                   # cards can't be discarded
+    no_count: bool = False                     # this location doesn't count toward winning
+    flags: frozenset = frozenset()             # "morag", "no_late_retreat"
+    approx: str = ""
     verified: bool = False
     modelled: bool = True
 
@@ -72,7 +84,12 @@ def get_location(name: Optional[str]) -> LocationDef:
         rec = carddb.location(name)
         if rec is None:
             return LocationDef(name=name, text="(not in the location list)", modelled=False)
-        kw, ok = parse_location(rec["name"], rec["ability"])
+        from .extra_locations import LOC_EXTRA, NO_EFFECT
+        if rec["name"] in LOC_EXTRA:
+            kw = dict(LOC_EXTRA[rec["name"]])
+            ok = any(k != "approx" for k in kw) or kw.get("approx") == NO_EFFECT
+        else:
+            kw, ok = parse_location(rec["name"], rec["ability"])
         LOCATIONS[k] = LocationDef(name=rec["name"], text=rec["ability"], modelled=ok, **kw)
     return LOCATIONS[k]
 
