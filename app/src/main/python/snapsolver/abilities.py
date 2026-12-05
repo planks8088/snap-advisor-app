@@ -93,13 +93,16 @@ def _afflict_all_others(amount):
             for c in lane.mine:
                 if c is not inst and c.revealed:
                     c.buff -= amount
-            lane.opp_cards = [p - amount for p in lane.opp_cards]
+        for j, lane in enumerate(g.lanes):
+            for k in range(len(lane.opp_cards)):
+                _eng().opp_afflict(g, j, k, amount)
     return on_reveal
 
 
 def _afflict_enemies_here(amount):
     def on_reveal(g, li, inst):
-        g.lanes[li].opp_cards = [p - amount for p in g.lanes[li].opp_cards]
+        for k in range(len(g.lanes[li].opp_cards)):
+            _eng().opp_afflict(g, li, k, amount)
     return on_reveal
 
 
@@ -185,9 +188,9 @@ def _destroy_others_here(per=None, absorb=False):
 def _destroy_enemy_at_least(power):
     def on_reveal(g, li, inst):
         lane = g.lanes[li]
-        big = [p for p in lane.opp_cards if p >= power]
+        big = [k for k, p in enumerate(lane.opp_cards) if p >= power]
         if big:
-            lane.opp_cards.remove(max(big))
+            _eng().opp_destroy(g, li, max(big, key=lambda k: lane.opp_cards[k]))
     return on_reveal
 
 
@@ -195,12 +198,15 @@ def _destroy_all_at_most(power):
     def on_reveal(g, li, inst):
         from .engine import card_power_raw
         lane = g.lanes[li]
+        e = _eng()
         for c in [c for c in lane.mine if c is not inst and (c.revealed or c is inst)
                   and card_power_raw(g, li, c) <= power]:
-            lane.mine.remove(c)
+            e.destroy(g, li, c)
         if card_power_raw(g, li, inst) <= power and inst in lane.mine:
-            lane.mine.remove(inst)
-        lane.opp_cards = [p for p in lane.opp_cards if p > power]
+            e.destroy(g, li, inst)
+        for k in range(len(lane.opp_cards) - 1, -1, -1):
+            if lane.opp_cards[k] <= power:
+                e.opp_destroy(g, li, k)
     return on_reveal
 
 
@@ -233,7 +239,8 @@ def _steal_here(amount):
                 c.buff -= amount
                 n += 1
         n += len(lane.opp_cards)
-        lane.opp_cards = [p - amount for p in lane.opp_cards]
+        for k in range(len(lane.opp_cards)):
+            _eng().opp_afflict(g, li, k, amount)
         inst.buff += amount * n
     return on_reveal
 
@@ -283,7 +290,20 @@ def _others_here(g, li, inst):
     return [c for c in g.lanes[li].mine if c is not inst and c.revealed]
 
 
+_REPEAT_DEPTH = [0]
+
+
 def _repeat_reveals(g, li, inst):
+    if _REPEAT_DEPTH[0] >= 2:   # two Odins would otherwise repeat each other forever
+        return
+    _REPEAT_DEPTH[0] += 1
+    try:
+        _repeat_reveals_once(g, li, inst)
+    finally:
+        _REPEAT_DEPTH[0] -= 1
+
+
+def _repeat_reveals_once(g, li, inst):
     for c in _others_here(g, li, inst):
         if c.d.on_reveal and not c.silenced:
             c.d.on_reveal(g, li, c)
@@ -372,9 +392,10 @@ def _destroy_others_here_plain(g, li, inst):
 
 def _destroy_enemy_one_cost(g, li, inst):
     # The opponent's cards are only known by power; 1-Cost cards are usually 3 or less.
-    small = [p for p in g.lanes[li].opp_cards if p <= 3]
+    opp = g.lanes[li].opp_cards
+    small = [k for k, p in enumerate(opp) if p <= 3]
     if small:
-        g.lanes[li].opp_cards.remove(min(small))
+        _eng().opp_destroy(g, li, min(small, key=lambda k: opp[k]))
 
 
 def _destroy_all_one_cost(g, li, inst):
@@ -382,7 +403,9 @@ def _destroy_all_one_cost(g, li, inst):
     for j, lane in enumerate(g.lanes):
         for c in [c for c in lane.mine if c.revealed and c.cost == 1 and c is not inst]:
             e.destroy(g, j, c)
-        lane.opp_cards = [p for p in lane.opp_cards if p > 3]
+        for k in range(len(lane.opp_cards) - 1, -1, -1):
+            if lane.opp_cards[k] <= 3:
+                e.opp_destroy(g, j, k)
 
 
 def _silence_ongoing_here(g, li, inst):

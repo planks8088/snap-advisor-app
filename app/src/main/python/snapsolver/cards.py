@@ -47,12 +47,43 @@ class CardDef:
     # "blocks_reveals" (Cosmo), "blocks_my_plays" (Ebony Maw), "lockdown" (Professor X),
     # "onslaught", "discard_eot" (Black Cat), "turn2_draw" (Domino)
     flags: frozenset = frozenset()
+    # Changes to this card's cost in hand: (g, name) -> delta
+    cost_fn: Optional[Callable] = None
+    # While in play, changes the cost of your cards in hand: (g, src, name) -> delta
+    hand_cost: Optional[Callable] = None
+    # Activate: used once, on the turn after it's played: (g, li, inst)
+    activate: Optional[Callable] = None
+    # While in play, after you play another card: (g, li, inst, played_li, played)
+    on_play_other: Optional[Callable] = None
+    # While in play, when you draw a card: (g, li, inst, name) -> name of the drawn card
+    on_draw: Optional[Callable] = None
+    # Start of each turn while in play: (g, li, inst)
+    start_of_turn: Optional[Callable] = None
+    # At the end of the game while in play: (g, li, inst)
+    end_of_game: Optional[Callable] = None
+    # While in play, when another ally is destroyed / you discard a card
+    on_ally_destroyed: Optional[Callable] = None   # (g, li, inst, dead_li, dead)
+    on_ally_discard: Optional[Callable] = None     # (g, li, inst, name)
+    # Game Start effect: (g, name)
+    game_start: Optional[Callable] = None
+    # End of turn while in your hand: (g, name)
+    in_hand_eot: Optional[Callable] = None
+    # How the ability is simplified, if it is
+    approx: str = ""
     verified: bool = False
     modelled: bool = True   # False: the text wasn't understood, so it's treated as no ability
     has_ongoing: bool = field(init=False, default=False)
+    move_limit: int = field(init=False, default=0)   # Moveable: how many times you can move it
 
     def __post_init__(self):
         self.has_ongoing = any((self.ongoing_card, self.ongoing_lane, self.ongoing_opp, self.lane_mult))
+        t = self.text or ""
+        if "Moveable twice" in t:
+            self.move_limit = 2
+        elif "Moveable once" in t or "You can move this once" in t or "moveable_once" in self.flags:
+            self.move_limit = 1
+        elif t.strip().rstrip(".") == "Moveable" or "You can move this each turn" in t:
+            self.move_limit = 99
 
 
 CARDS: dict[str, CardDef] = {}
@@ -74,7 +105,14 @@ def get_card(name: str, cost: int | None = None, power: int | None = None) -> Ca
     from .abilities import parse_card
     rec = carddb.card(name)
     if rec is not None:
-        hooks, ok = parse_card(rec["name"], rec["ability"], set(carddb.card_names(released_only=False)))
+        from .extra import EXTRA
+        if rec["name"] in EXTRA:
+            from .extra import NO_EFFECT
+            hooks = dict(EXTRA[rec["name"]])
+            # an entry with only a note is a card whose ability isn't simulated
+            ok = any(k != "approx" for k in hooks) or hooks.get("approx") == NO_EFFECT
+        else:
+            hooks, ok = parse_card(rec["name"], rec["ability"], set(carddb.card_names(released_only=False)))
         cd = CardDef(name=name, cost=rec["cost"], power=rec["power"], text=rec["ability"],
                      modelled=ok, **hooks)
         CARDS[name] = cd
@@ -140,7 +178,7 @@ card("Hawkeye", 1, 1, "On Reveal: If you play a card at this location next turn,
      verified=True, on_reveal=_hawkeye_reveal, after_turn=_hawkeye_after)
 card("Quicksilver", 1, 2, "Starts in your opening hand.", verified=True)
 card("Misty Knight", 1, 3, verified=True)
-card("Nightcrawler", 1, 3, "You can move this once. (moving isn't modelled yet)", verified=True)
+card("Nightcrawler", 1, 3, "You can move this once.", verified=True)
 card("Medusa", 2, 2, "On Reveal: If this is at the middle location, +3 Power.", verified=True,
      on_reveal=lambda g, li, inst: setattr(inst, "buff", inst.buff + (3 if li == 1 else 0)))
 card("Star-Lord", 2, 2, "On Reveal: If your opponent played a card here this turn, +4 Power.",

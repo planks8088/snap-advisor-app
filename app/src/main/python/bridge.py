@@ -75,7 +75,10 @@ def card_list(files_dir):
         if source in ("", "None"):
             continue  # alternate-mode and generated cards
         d = get_card(name)
-        out.append({"name": name, "cost": d.cost, "power": d.power, "ability": d.text or "",
+        ability = d.text or ""
+        if d.approx:
+            ability += ("\n(Simplified: " if d.modelled else "\n(") + d.approx + ")"
+        out.append({"name": name, "cost": d.cost, "power": d.power, "ability": ability,
                     "modelled": d.modelled, "starter": source == "Starter Card"})
     out.sort(key=lambda c: (c["cost"], c["name"]))
     return json.dumps(out)
