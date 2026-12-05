@@ -162,7 +162,8 @@ class Session:
             board.problems.append(f"turn read as {raw}; following the match it's turn {turn}")
         board.turn = turn
         e = board.energy
-        if e is None or (e != turn and (board.energy_conf < 0.6 or not 0 <= e <= turn + 2)):
+        if e is None or (e != turn and (board.energy_conf < 0.6 or not 0 <= e <= turn + 4
+                                        or (e > turn + 2 and board.energy_conf < 0.8))):
             if e is not None and e != turn:
                 board.problems.append(f"energy read as {e}; used {turn}")
             board.energy = turn

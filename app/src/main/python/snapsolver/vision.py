@@ -103,9 +103,10 @@ BADGES = {
 }
 
 
-def badge_crop(scr: Screen, kind, x, y):
+def badge_crop(scr: Screen, kind, x, y, scale=1.0):
     k = BADGES[kind]
-    return scr.crop(x - k["hw"], y - k["top"], x + k["hw"], y + k["bottom"])
+    return scr.crop(int(round(x - k["hw"] * scale)), int(round(y - k["top"] * scale)),
+                    int(round(x + k["hw"] * scale)), int(round(y + k["bottom"] * scale)))
 
 
 def badge_glyphs(scr: Screen, kind, x, y):
@@ -113,14 +114,30 @@ def badge_glyphs(scr: Screen, kind, x, y):
     return glyphs(badge_crop(scr, kind, x, y), min_h=k["min_h"], max_h=k["max_h"], floor=k["floor"])
 
 
-def read_badge(scr: Screen, kind, x, y):
+def read_badge(scr: Screen, kind, x, y, scale=1.0, retry=True):
     k = BADGES[kind]
     # Location totals and card Power can go below zero (Negative Zone, Hobgoblin...)
-    return read_number(badge_crop(scr, kind, x, y), k["digits"], k["floor"],
-                       min_h=k["min_h"], max_h=k["max_h"], signed=kind in ("lane", "card", "power"))
+    crop = badge_crop(scr, kind, x, y, scale)
+    v, c = read_number(crop, k["digits"], k["floor"], min_h=k["min_h"], max_h=k["max_h"],
+                       signed=kind in ("lane", "card", "power"), retry=retry)
+    if v is not None and v < 0 and kind in ("card", "power") and not _red_number(crop, k["floor"]):
+        # A card below zero has had its Power reduced, and reduced Power is drawn in red;
+        # a "minus" before a white or green number is a bit of frame or a name logo.
+        v = -v
+    return v, c
 
 
-def find_badges(scr: Screen, cx, cy, search=(20, 16), bw=38, bh=42, ring=8, top=6):
+def _red_number(crop, floor):
+    from .digits import digit_mask
+    m = digit_mask(crop, floor)
+    if not m.any():
+        return False
+    c = crop.astype(np.int16)
+    red = (c[..., 0] > 190) & (c[..., 1] < 65) & (c[..., 2] < 95)
+    return (red & m).sum() >= 0.4 * m.sum()
+
+
+def find_badges(scr: Screen, cx, cy, search=(20, 16), bw=38, bh=42, ring=8, top=6, min_inner=0.38, min_score=0.2):
     """Candidate positions of an orange power badge near (cx, cy), best first:
     list of (x, y, score). Nearby glows can outscore the badge itself, so callers
     try the candidates until one holds a readable number."""
@@ -137,12 +154,12 @@ def find_badges(scr: Screen, cx, cy, search=(20, 16), bw=38, bh=42, ring=8, top=
     for yy in range(ring, H - bh - ring, 2):
         for xx in range(ring, W - bw - ring, 2):
             inner = _box_sum(ii, yy, xx, bh, bw) / (bw * bh)
-            if inner < 0.38:
+            if inner < min_inner:
                 continue
             outer_all = _box_sum(ii, yy - ring, xx - ring, bh + 2 * ring, bw + 2 * ring)
             ring_frac = (outer_all - inner * bw * bh) / ((bw + 2 * ring) * (bh + 2 * ring) - bw * bh)
             s = inner - 0.6 * ring_frac
-            if s >= 0.2:
+            if s >= min_score:
                 cands.append((s, x0 + xx + bw // 2, y0 + yy + bh // 2))
     cands.sort(reverse=True)
     picked = []
@@ -158,6 +175,58 @@ def find_badge(scr: Screen, cx, cy, **kw):
     """Best badge position near (cx, cy) as (x, y, score), or None."""
     c = find_badges(scr, cx, cy, **kw)
     return c[0] if c else None
+
+
+def read_card_power(scr: Screen, x, y):
+    """A board card's Power at a badge found at (x, y). The badge finder can sit a little
+    right of centre when part of the badge is covered, cutting the "1" off a "14": if a
+    reading a little to the left shows the same digit with a 1 before it, take that."""
+    v, c = read_badge(scr, "card", x, y)
+    if v is not None and 0 <= v <= 9:
+        v2, c2 = read_badge(scr, "card", x - 9, y)
+        if v2 is not None and v2 == 10 + v and c2 >= 0.6:
+            return v2, x - 9
+    if v == 1:
+        # ...or left of centre, cutting the second digit off a "14"
+        v2, c2 = read_badge(scr, "card", x + 9, y)
+        if v2 is not None and 10 <= v2 <= 19 and c2 >= 0.6:
+            return v2, x + 9
+    return v, x
+
+
+def find_lane_cards(scr: Screen, slots, lane_badge):
+    """Power badges of the cards on one side of a location, in play order: [(x, y, power)].
+    Cards sit roughly in a 2 x 2 grid. Each spot is first searched closely for a clear
+    badge; a spot with nothing there is then searched more widely for a fainter one,
+    since cards are placed a little off their spots and a badge can be half hidden
+    behind the name of the card above it. A badge is never counted twice."""
+    found = [None] * len(slots)
+
+    def taken(x, y):
+        return any(f and abs(x - f[0]) < 60 and abs(y - f[1]) < 60 for f in found)
+
+    for k, (sx, sy) in enumerate(slots):
+        cands = [(x, y) for x, y, _ in find_badges(scr, sx, sy) if not taken(x, y)]
+        for x, y in cands:
+            power, x = read_card_power(scr, x, y)
+            if power is not None:
+                found[k] = (x, y, power)
+                break
+        if cands and not found[k]:
+            # A clear badge whose number can't be read: a card all the same (its
+            # Power is worked out from the location's total later).
+            found[k] = (cands[0][0], cands[0][1], None)
+    for k, (sx, sy) in enumerate(slots):
+        if found[k]:
+            continue
+        for x, y, _ in find_badges(scr, sx, sy, search=(40, 34), top=8, min_inner=0.2, min_score=0.1):
+            if taken(x, y) or (abs(y - lane_badge[1]) < 50 and abs(x - lane_badge[0]) < 80):
+                continue
+            power, x = read_card_power(scr, x, y)
+            if power is not None and read_badge(scr, "card", x, y)[1] >= 0.5:
+                found[k] = (x, y, power)
+                break
+    return [f for f in found if f]
 
 
 def find_card_badge(scr: Screen, cx, cy):
@@ -398,6 +467,15 @@ def parse_button(text):
     return None   # anything else: fall back to reading the digit from the image
 
 
+def _end_screen_text(button_text):
+    """The end screen has a "Collect Rewards" button where End Turn was. Without the
+    phone's text reading (button_text None) the picture alone decides."""
+    if button_text is None:
+        return True
+    t = re.sub(r"[^a-z]", "", button_text.lower())
+    return bool(re.search(r"coll|rewar|ewards|claim|continue|next", t))
+
+
 def button_words(scr: Screen) -> bool:
     """Words, not "t/6", in bright letters on the End Turn button: on the last turn it
     reads "FINAL TURN". (Words in dim letters, while waiting, aren't picked up.)"""
@@ -488,9 +566,20 @@ def card_by_name(text, cost=None, power=None, deck_list=None):
     return None, 0.0
 
 
-def _text_for_cards(hand_text, xs):
+def get_card_stats(name):
+    from .cards import get_card
+    d = get_card(name)
+    return (d.cost, d.power) if d else None
+
+
+def _cut_off(read, base):
+    """A two-digit Power read as its first digit (the badge's edge hid the second)."""
+    return base >= 10 and 0 <= read < 10 and str(base).startswith(str(read))
+
+
+def _text_for_cards(hand_text, xs, width=HAND_COST_TO_POWER):
     """Join the text lines that fall on each hand card (cards are listed by their
-    cost-badge x; a card's face runs from there to its power badge)."""
+    cost-badge x; a card's face runs from there to its power badge, `width` on)."""
     out = {x: [] for x in xs}
     if not hand_text or not xs:
         return {x: "" for x in xs}
@@ -499,8 +588,8 @@ def _text_for_cards(hand_text, xs):
             t, tx, ty = str(item.get("t", "")), float(item.get("x")), float(item.get("y", 0))
         except (TypeError, ValueError, AttributeError):
             continue
-        near = min(xs, key=lambda x: abs(x + HAND_COST_TO_POWER / 2 - tx))
-        if near - 25 <= tx <= near + HAND_COST_TO_POWER + 25:
+        near = min(xs, key=lambda x: abs(x + width / 2 - tx))
+        if near - 25 <= tx <= near + width + 25:
             out[near].append((ty, tx, t))
     return {x: " ".join(t for _, _, t in sorted(v)) for x, v in out.items()}
 
@@ -531,87 +620,145 @@ def read_badge_near(scr: Screen, kind, x, y):
     return best
 
 
+def hand_layout(n):
+    """Where the cards of an n-card hand sit: [(cost x, cost y, power x, power y, scale)].
+    Up to 4 cards are full size and centred. From 5 cards the hand fills the width: the
+    cards shrink to fit and fan out, so the end cards tilt and sit lower (measured on
+    5- and 6-card hands; 7 is extrapolated)."""
+    if n <= 4:
+        return [(HAND_CENTRE_COST_X + (k - (n - 1) / 2) * HAND_PITCH, HAND_BADGE_Y,
+                 HAND_CENTRE_COST_X + (k - (n - 1) / 2) * HAND_PITCH + HAND_COST_TO_POWER, HAND_BADGE_Y - 4, 1.0)
+                for k in range(n)]
+    pitch, y0, arc, tilt = {5: (208.0, 1770, 6.0, -3.0), 6: (173.8, 1788, 4.3, -4.0),
+                            7: (147.5, 1800, 3.6, -4.5)}[min(n, 7)]
+    sc = pitch / HAND_PITCH
+    out = []
+    for k in range(n):
+        u = k - (n - 1) / 2
+        x = 36 + k * pitch
+        mid = y0 + arc * u * u
+        out.append((x, mid + tilt * u, x + HAND_COST_TO_POWER * sc, mid - tilt * u, sc))
+    return out
+
+
+def _number_tint(scr, x, y, sc):
+    """Green (buffed) or red (reduced) digits on a hand card's Power badge, else None."""
+    from .digits import digit_mask
+    crop = badge_crop(scr, "power", int(round(x)), int(round(y)), sc)
+    h, w = crop.shape[:2]
+    crop = crop[int(h * 0.2):int(h * 0.8), int(w * 0.25):int(w * 0.75)]   # where the digits are
+    m = digit_mask(crop, BADGES["power"]["floor"])
+    if m.sum() < 20:
+        return None
+    c = crop.astype(np.int16)
+    r, g, b = c[..., 0], c[..., 1], c[..., 2]
+    green = ((g - np.maximum(r, b) > 35) & (g > 150) & m).sum()
+    red = ((r > 190) & (g < 65) & (b < 95) & m).sum()
+    if green >= 0.4 * m.sum():
+        return "green"
+    if red >= 0.4 * m.sum():
+        return "red"
+    return None
+
+
+def _hand_art_box(cx, cy, sc):
+    return (int(cx + 5 * sc), int(cy + 18 * sc), int(cx + (HAND_COST_TO_POWER - 5) * sc), int(cy + 178 * sc))
+
+
+def _read_hand_badge(scr, kind, x, y, sc):
+    """Clearest reading of a hand badge around where the layout puts it."""
+    best = (None, 0.0)
+    for dy in (0, -8, 8, -16, 16):
+        for dx in (0, -7, 7):
+            v, c = read_badge(scr, kind, int(round(x + dx)), int(round(y + dy)), sc, retry=False)
+            if v is not None and c > best[1]:
+                best = (v, c)
+                if c >= 0.8:
+                    return best
+    if best[0] is None:
+        best = read_badge(scr, kind, int(round(x)), int(round(y)), sc)
+    return best
+
+
+def _card_at(scr, cx, cy, sc):
+    a = np.asarray(scr.crop_img(*_hand_art_box(cx, cy, sc))).astype(np.int16)
+    return a.size > 0 and a.mean() > 45 and a.std() > 30
+
+
+def _find_hand_layout(scr, hint=None):
+    """The hand size whose card spots all hold a card with clear numbers: the largest
+    such size (a smaller hand's spots don't line up with a bigger hand's cards).
+    hint: a size to try first (the number of names the phone read in the hand).
+    Returns (slots, readings) or ([], [])."""
+    sizes = list(range(7, 0, -1))
+    if hint and 1 <= hint <= 7:
+        sizes.remove(hint)
+        sizes.insert(0, hint)
+    for n in sizes:
+        slots = hand_layout(n)
+        if not all(_card_at(scr, cx, cy, sc) for cx, cy, _, _, sc in slots):
+            continue
+        reads, ok, both = [], True, 0
+        for cx, cy, px, py, sc in slots:
+            cost = _read_hand_badge(scr, "cost", cx, cy, sc)
+            power = _read_hand_badge(scr, "power", px, py, sc)
+            clear_c, clear_p = cost[0] is not None and cost[1] >= 0.6, power[0] is not None and power[1] >= 0.6
+            if not (clear_c or clear_p):
+                ok = False
+                break
+            both += clear_c and clear_p
+            reads.append((cost, power))
+        # both numbers clear on all but one card: the spots really are on the cards
+        if ok and both >= n - 1:
+            return slots, reads
+    return [], []
+
+
 def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand_text=None):
     """Find the cards in hand.
 
-    Cards whose art the reader knows are found by sliding along the hand and
-    matching art. The hand is evenly spaced and centred, so the gaps left over
-    show where any other cards are; those are read from their cost and power and
-    matched against your deck. When that match is unambiguous the reader learns
-    the card's art for next time.
+    The hand's size is found from where cards and their cost and power badges are
+    (see hand_layout); each card is then recognised by its art, or from its cost and
+    power against your deck, and the name printed on it (read by the phone) settles
+    any doubt. When a card is recognised for sure the reader learns its art.
     """
     problems = []
-    full, left, names = _art_lib()
-    picks = []
-    if names:
-        best = []
-        for x in range(20, REF_W - HAND_COST_TO_POWER - 10, 4):
-            crop = scr.crop_img(x + 5, HAND_ART_Y[0], x + 5 + HAND_CARD_ART_W, HAND_ART_Y[1])
-            nm, d = identify(crop, part="left", allowed=allowed)
-            best.append((d, x, nm))
-        for d, x, nm in sorted(best):
-            if d > HAND_MATCH_MAX:
-                break
-            if all(abs(x - px) >= 120 for _, px, _ in picks):
-                picks.append((d, x, nm))
-        picks.sort(key=lambda t: t[1])
-
-    xs = [x for _, x, _ in picks]
-    gaps = [b - a for a, b in zip(xs, xs[1:]) if 120 <= b - a <= 250]
-    measured = sorted(gaps)[len(gaps) // 2] if gaps else None
-
-    def readable(x):
-        cost, cc = read_badge_near(scr, "cost", int(round(x)), HAND_BADGE_Y)
-        power, pc = read_badge_near(scr, "power", int(round(x)) + HAND_COST_TO_POWER, HAND_BADGE_Y - 4)
-        # keep a number only if it's read clearly; one clear number is enough to find the card
-        return (cost if cc >= 0.6 else None), (power if pc >= 0.6 else None)
-
-    # Several hand sizes can fit the recognised cards (the middle three of five sit
-    # where a hand of three would), so take the largest one whose other slots all
-    # hold a card.
-    layout = None
-    layout_slots = None
-    for n in range(max(1, len(picks)), 8):
-        # Up to 4 cards sit at full width, a fixed distance apart; more cards squeeze together.
-        pitch = HAND_PITCH if n <= 4 else (measured or max(120, (REF_W - 215) / (n - 1)))
-        slots = _hand_slots(n, pitch)
-        if slots[0] < 15 or slots[-1] > REF_W - HAND_COST_TO_POWER - 15:
-            continue
-        if not all(min(abs(x - sl) for sl in slots) < 30 for x in xs):
-            continue
-        extra = [sl for sl in slots if all(abs(sl - x) >= 30 for x in xs)]
-        if not all(card_in_hand_at(scr, sl) for sl in extra):
-            continue
-        reads = [(sl, *readable(sl)) for sl in extra]
-        if all(c is not None or p is not None for _, c, p in reads):
-            layout = reads
-            layout_slots = slots
-    if layout is None:
-        layout = []
-        if picks:
-            problems.append("hand layout unclear; only recognised cards are listed")
-
+    hint = None
+    if hand_text:
+        hint = len([t for t in hand_text if isinstance(t, dict) and len(_norm(str(t.get("t", "")))) >= 3]) or None
+    slots, reads = _find_hand_layout(scr, hint)
+    if not slots and card_in_hand_at(scr, HAND_CENTRE_COST_X):
+        problems.append("couldn't make out the cards in hand")
+    _, _, names = _art_lib()
     cards = []
-    for d, x, nm in picks:
-        if layout_slots:   # art matches can be a little off; read the badges where the card is
-            near = min(layout_slots, key=lambda sl: abs(sl - x))
-            if abs(near - x) < 40:
-                x = near
-        ix = int(round(x))
-        cost, cost_conf = read_badge_near(scr, "cost", ix, HAND_BADGE_Y)
-        power, power_conf = read_badge_near(scr, "power", ix + HAND_COST_TO_POWER, HAND_BADGE_Y - 4)
-        base = deck_stats.get(nm)
-        if base:
-            # A misread cost would make the advice suggest cards you can't afford, so
-            # only believe a number that differs from the card's own when it's read clearly.
-            # In a crowded hand (5+ cards) the next card's cost badge overlaps this card's
-            # power badge, so use the card's own numbers there.
-            crowded = measured is not None and measured < 215
-            if cost is None or crowded or (cost != base[0] and (cost_conf < 0.8 or abs(cost - base[0]) > 2)):
-                cost = base[0]
-            if power is None or crowded or (power != base[1] and power_conf < 0.85):
-                power = base[1]
-        cards.append({"name": nm, "cost": cost, "power": power, "match": round(d, 2), "x": x})
+    unknown = []   # (x, cost, power) of cards the art didn't recognise
+    boxes = {}
+    for (cx, cy, px, py, sc), ((cost, cc), (power, pc)) in zip(slots, reads):
+        x = int(round(cx))
+        box = _hand_art_box(cx, cy, sc)
+        boxes[x] = box
+        nm, d = (None, 999.0)
+        if names:
+            art = scr.crop_img(*box)
+            w, h = art.size
+            nm, d = identify(art.crop((0, 0, int(w * HAND_CARD_ART_W / (HAND_COST_TO_POWER - 10)), h)),
+                             part="left", allowed=allowed)
+        if nm is not None and d <= HAND_MATCH_MAX:
+            base = deck_stats.get(nm) or (get_card_stats(nm))
+            if base:
+                # A misread cost would make the advice suggest cards you can't afford, so
+                # only believe a number that differs from the card's own when it's read clearly.
+                if cost is None or (cost != base[0] and (cc < 0.8 or abs(cost - base[0]) > 2)):
+                    cost = base[0]
+                tint = _number_tint(scr, px, py, sc) if power is not None else None
+                shown_changed = (tint == "green" and power > base[1]) or (tint == "red" and power < base[1])
+                if power is None or (power != base[1] and ((pc < 0.85 and not (shown_changed and pc >= 0.6))
+                                                           or _cut_off(power, base[1]))):
+                    power = base[1]
+            cards.append({"name": nm, "cost": cost, "power": power, "match": round(d, 2), "x": x})
+        else:
+            unknown.append((x, cost if cc >= 0.6 else None, power if pc >= 0.6 else None))
+    layout = unknown
 
     from .cards import get_card
     taken = {c["name"] for c in cards}
@@ -624,8 +771,7 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
     # How sure each guess is decides whether the name on the card can overrule it.
     notes = {}       # x -> problem to report if the card's name doesn't settle it
     learnable = set()
-    for sl, cost, power in layout:
-        x = int(round(sl))
+    for x, cost, power in layout:
         cands = [n for n in (deck_list or []) if n not in taken and fits(n, cost, power)]
         if not cands:
             # Cards that locations and abilities create (Rocks from Subterranea, etc.)
@@ -653,7 +799,8 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
 
     # The name on the card settles cards the reader wasn't sure of, and cards that
     # aren't in your deck list: every card in the game can be recognised this way.
-    texts = _text_for_cards(hand_text, [c["x"] for c in cards]) if hand_text else {}
+    width = HAND_COST_TO_POWER * (slots[0][4] if slots else 1.0)
+    texts = _text_for_cards(hand_text, [c["x"] for c in cards], width) if hand_text else {}
     for c in cards:
         text = texts.get(c["x"], "")
         if not text:
@@ -679,7 +826,7 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
 
     for c in cards:
         if learn and c["x"] in learnable and c["name"] != "?" and not c["name"].startswith("Unknown"):
-            learn_art(c["name"], scr.crop_img(*hand_art_box(c["x"])))
+            learn_art(c["name"], scr.crop_img(*boxes[c["x"]]))
     problems += [p for p in notes.values() if p]
     cards = [c for c in cards if c["name"] != "?"]
     return cards, problems
@@ -743,6 +890,103 @@ def _lookalike(read, real):
     return len(diff) == 1 and frozenset(diff[0]) in _LOOKALIKE
 
 
+def _fix_over(powers, total):
+    """The opponent's cards add up to more than their total: a number picked up a stray
+    digit ("3" read as "35"). Drop the digit that brings them closest without going over."""
+    known = [p for p in powers if p is not None]
+    if sum(known) - total < 10:
+        return
+    best = None
+    for k, p in enumerate(powers):
+        if p is None or p < 10:
+            continue
+        for alt in (p // 10, p % 10):
+            new = sum(known) - p + alt
+            if new <= total and (best is None or total - new < best[0]):
+                best = (total - new, k, alt)
+    if best:
+        powers[best[1]] = best[2]
+
+
+def _doubled(b, i, side):
+    """Iron Man (or the like) on that side of the location: its total is doubled."""
+    if side == "me":
+        here = [c["name"] for c in b.my_cards[i]]
+    else:
+        here = [n for n in (b.opp_named[i] if i < len(b.opp_named) else []) if n]
+    return any(n in ("Iron Man", "Champion") for n in here)
+
+
+def _lane_bonus(b, i, side, powers):
+    """Power a location's total shows beyond its cards because of recognised Ongoing
+    cards: Iron Man doubling it, Mister Fantastic next door, Klaw on the left."""
+    from .cards import get_card
+    def names(j):
+        if side == "me":
+            return [c["name"] for c in b.my_cards[j]]
+        return [n for n in (b.opp_named[j] if j < len(b.opp_named) else []) if n]
+    bonus = 0
+    for j in (i - 1, i + 1):
+        if 0 <= j < 3:
+            for n in names(j):
+                if n == "Mister Fantastic":
+                    m = re.search(r"\+(\d+) Power", get_card(n).text or "")
+                    bonus += int(m.group(1)) if m else 2
+                if n == "Klaw" and j == i - 1:
+                    bonus += 6
+    return bonus
+
+
+def _reconcile_lanes(b):
+    """Make each side's cards add up to its location total. A card whose number
+    couldn't be read gets what's left over; a card read as "1" in a location that's
+    10-18 short was a "1x" with its second digit hidden; and a location still 5 or more
+    short has a card whose badge is hidden altogether (behind the name of the card above
+    it), so it counts as a card: that location has one space fewer."""
+    for i in range(3):
+        for side in ("me", "opp"):
+            total = b.my_power[i] if side == "me" else b.opp_power[i]
+            if side == "me":
+                powers = [c["power"] for c in b.my_cards[i]]
+            else:
+                powers = list(b.opp_cards[i])
+            if total is not None and _doubled(b, i, side):
+                total = total // 2
+            if total is None:
+                powers = [p if p is not None else 0 for p in powers]
+            else:
+                if side == "opp":
+                    _fix_over(powers, total)
+                unread = [k for k, p in enumerate(powers) if p is None]
+                rest = total - sum(p for p in powers if p is not None)
+                for n, k in enumerate(unread):
+                    share = rest // len(unread) + (1 if n < rest % len(unread) else 0)
+                    powers[k] = max(0, share)
+                rest = total - sum(powers)
+                ones = [k for k, p in enumerate(powers) if p == 1]
+                zeros = [k for k, p in enumerate(powers) if p == 0]
+                if 9 <= rest <= 18 and len(ones) == 1:
+                    powers[ones[0]] = 1 + rest
+                    b.problems.append(f"a {1 + rest} at location {i + 1} was read as 1; worked it out from the total")
+                elif rest == 10 and len(zeros) == 1:
+                    powers[zeros[0]] = 10
+                    b.problems.append(f"a 10 at location {i + 1} was read as 0; worked it out from the total")
+                elif rest - _lane_bonus(b, i, side, powers) >= 5 and len(powers) < 4:
+                    powers.append(rest)
+                    who = "your" if side == "me" else "their"
+                    b.problems.append(f"one of {who} cards at location {i + 1} is hidden; counted it from the total")
+                    if side == "me":
+                        b.my_cards[i].append({"name": f"Unknown ({rest})", "power": rest, "match": None,
+                                              "bx": None, "by": None, "hidden": True})
+                    else:
+                        b.opp_named[i].append(None)
+            if side == "me":
+                for c, p in zip(b.my_cards[i], powers):
+                    c["power"] = p
+            else:
+                b.opp_cards[i] = powers
+
+
 def _check_card_powers(b, deck_stats):
     """Your cards' Power should add up to the location's total (location bonuses
     can only add to it). When the cards add up to clearly more, one was misread
@@ -793,8 +1037,13 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
     if not scr.aspect_ok:
         b.problems.append("screen shape differs from the one this was tuned on; positions may be off")
 
-    if _phase(scr) == "game_over":
+    if _phase(scr) == "game_over" and _end_screen_text(button_text):
         b.phase = "game_over"
+    elif _phase(scr) == "game_over":
+        # No energy orb or Retreat button, but no "Collect Rewards" either: something is
+        # covering the bottom of the screen (the phone's screenshot bar, a notification).
+        b.phase = "not_my_turn"
+        return b
     else:
         b.turn, b.turn_conf = read_turn(scr)
         b.energy, b.energy_conf = read_badge(scr, "energy", *ENERGY)
@@ -812,8 +1061,10 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
         # Your turn to play when "t/6" (or "Final Turn") shows on the End Turn button
         # and the button is lit (it's dimmed while the turn is still starting).
         b.phase = "my_turn" if (b.turn is not None or b.final) and button_active(scr) else "not_my_turn"
-    if b.turn is not None and b.energy is not None and b.energy > b.turn + 1:
-        # More than one bonus energy is rare; a misread digit is likelier.
+    if b.turn is not None and b.energy is not None and b.energy > b.turn + 1 and (
+            b.energy_conf < 0.8 or b.energy > b.turn + 4):
+        # Bonus energy (Altar of Death, Djinn...) is believed when the number is clear;
+        # an unclear one that's well over the turn is likelier a misread digit.
         b.problems.append(f"read energy as {b.energy} on turn {b.turn}; used {b.turn}")
         b.energy = b.turn
     if b.phase == "my_turn" and b.turn is None and b.energy is not None:
@@ -854,11 +1105,7 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
         if location_names is None:
             b.locations[i], b.location_text[i] = ocr_cache[key]
 
-        for (sx, sy) in MY_SLOTS[i]:
-            hit = find_card_badge(scr, sx, sy)
-            if not hit:
-                continue
-            bx, by, power = hit
+        for bx, by, power in find_lane_cards(scr, MY_SLOTS[i], LANE_ME[i]):
             art = scr.crop_img(*board_art_box(bx, by))
             nm, d = identify(art, "full", allowed_cards)
             if (nm is None or d > BOARD_MATCH_MAX) and deck_list:
@@ -870,12 +1117,8 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
                 nm = f"Unknown ({power})"
                 b.problems.append(f"didn't recognise one of your cards at location {i + 1}; treated as no ability")
             b.my_cards[i].append({"name": nm, "power": power, "match": round(d, 1), "bx": bx, "by": by})
-        for (sx, sy) in OPP_SLOTS[i]:
-            hit = find_card_badge(scr, sx, sy)
-            if not hit:
-                continue
-            bx, by, power = hit
-            b.opp_cards[i].append(power if power is not None else 0)
+        for bx, by, power in find_lane_cards(scr, OPP_SLOTS[i], LANE_OPP[i]):
+            b.opp_cards[i].append(power)
             # Their card, if its art is one the reader knows
             nm, d = identify(scr.crop_img(*board_art_box(bx, by)), "full", None)
             b.opp_named[i].append(nm if nm is not None and d <= BOARD_MATCH_MAX else None)
@@ -884,6 +1127,7 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
     if board_text:
         _name_board_cards(b, board_text, opp_pos, deck_list)
     _check_card_powers(b, deck_stats)
+    _reconcile_lanes(b)
     b.hand, probs = read_hand(scr, allowed_cards, deck_stats, deck_list, learn, hand_text=hand_text)
     b.problems += probs
     return b

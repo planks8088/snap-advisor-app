@@ -59,15 +59,15 @@ def _components(mask: np.ndarray):
     Works on horizontal runs of pixels rather than single pixels (pure Python,
     no scipy), which is many times faster on these small masks."""
     h, w = mask.shape
-    runs = []          # (y, x0, x1)
-    rows = []          # run indexes per row
-    for y in range(h):
-        edges = np.flatnonzero(np.diff(np.concatenate(([0], mask[y].astype(np.int8), [0]))))
-        idx = []
-        for a, b in zip(edges[0::2], edges[1::2]):
-            idx.append(len(runs))
-            runs.append((y, int(a), int(b)))
-        rows.append(idx)
+    padded = np.zeros((h, w + 2), np.int8)
+    padded[:, 1:-1] = mask
+    d = np.diff(padded, axis=1)
+    sy, sx = np.nonzero(d == 1)      # run starts, row by row (row-major order)
+    _, ex = np.nonzero(d == -1)      # run ends, in the same order
+    runs = list(zip(sy.tolist(), sx.tolist(), ex.tolist()))   # (y, x0, x1)
+    rows = [[] for _ in range(h)]    # run indexes per row
+    for i, y in enumerate(sy.tolist()):
+        rows[y].append(i)
     parent = list(range(len(runs)))
 
     def find(i):
@@ -99,10 +99,31 @@ def _components(mask: np.ndarray):
     return comps
 
 
-def glyphs(crop: np.ndarray, min_h: float = 0.3, max_h: float = 0.95, floor: int = 150, with_sign=False):
+def _open(mask: np.ndarray) -> np.ndarray:
+    """Erode then dilate by one pixel: thin lines (badge outlines, sparkles, the edge of
+    a name logo) that touch a digit and join it to the frame fall away; strokes stay."""
+    h, w = mask.shape
+    p = np.pad(mask, 1)
+    er = np.ones_like(mask)
+    for dy in range(3):
+        for dx in range(3):
+            er &= p[dy:dy + h, dx:dx + w]
+    p = np.pad(er, 1)
+    out = np.zeros_like(mask)
+    for dy in range(3):
+        for dx in range(3):
+            out |= p[dy:dy + h, dx:dx + w]
+    return out & mask
+
+
+def glyphs(crop: np.ndarray, min_h: float = 0.3, max_h: float = 0.95, floor: int = 150, with_sign=False,
+           opened=False):
     """Split a badge crop into glyph images (left to right). With with_sign, also
-    says whether a minus sign stands before the number: (glyphs, negative)."""
+    says whether a minus sign stands before the number: (glyphs, negative).
+    opened: clean thin lines off the number first (a second try, when the plain one fails)."""
     mask = digit_mask(crop, floor)
+    if opened:
+        mask = _open(mask)
     h, w = mask.shape
     out = []
     comps = _components(mask)
@@ -230,13 +251,22 @@ def classify(g: np.ndarray):
 
 
 def read_number(crop: np.ndarray, max_digits: int = 2, floor: int = 150, max_dist: float = 0.35,
-                min_h: float = 0.3, max_h: float = 0.95, signed=False):
-    """Read a number (-99 to 99 with signed) from a badge crop. Returns (value or None, confidence 0-1)."""
+                min_h: float = 0.3, max_h: float = 0.95, signed=False, retry=True):
+    """Read a number (-99 to 99 with signed) from a badge crop. Returns (value or None, confidence 0-1).
+    retry=False skips the second, cleaned-up try (for callers that search many spots)."""
+    v, c = _read_number(crop, max_digits, floor, max_dist, min_h, max_h, signed, False)
+    if v is None and retry:
+        # Something thin (the badge's outline, a logo's edge) may be joined to the digits
+        v, c = _read_number(crop, max_digits, floor, max_dist, min_h, max_h, signed, True)
+    return v, c
+
+
+def _read_number(crop, max_digits, floor, max_dist, min_h, max_h, signed, opened):
     neg = False
     if signed:
-        gs, neg = glyphs(crop, min_h=min_h, max_h=max_h, floor=floor, with_sign=True)
+        gs, neg = glyphs(crop, min_h=min_h, max_h=max_h, floor=floor, with_sign=True, opened=opened)
     else:
-        gs = glyphs(crop, min_h=min_h, max_h=max_h, floor=floor)
+        gs = glyphs(crop, min_h=min_h, max_h=max_h, floor=floor, opened=opened)
     if not gs:
         return None, 0.0
     if len(gs) > max_digits:

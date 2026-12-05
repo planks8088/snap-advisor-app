@@ -28,7 +28,7 @@ def start(files_dir, deck_json):
         deck=deck,
         stats={n: (get_card(n).cost, get_card(n).power) for n in list(CARDS) + deck},
         session=Session(deck, model, Calibration(os.path.join(files_dir, "calibration.json")),
-                        time_limit=2.5, deck_file=os.path.join(files_dir, "seen_decks.json")),
+                        time_limit=4.0, deck_file=os.path.join(files_dir, "seen_decks.json")),
         last=None,
     )
     return "\n".join(status)
