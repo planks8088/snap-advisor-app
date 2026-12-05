@@ -1,0 +1,513 @@
+"""Read a Marvel Snap board from a phone screenshot.
+
+Coordinates are measured on a 1080x2316 screenshot (the phone this was built
+on) and scaled by screen width for other phones. Everything returned comes
+with enough detail to check it (see Board.summary()).
+"""
+from __future__ import annotations
+
+import difflib
+import os
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+
+import numpy as np
+from PIL import Image, ImageOps
+
+from .digits import glyphs, read_number
+from .locations import is_known
+
+REF_W, REF_H = 1080, 2316
+DATA = os.path.join(os.path.dirname(__file__), "data")
+ART_FILE = os.path.join(DATA, "art.npz")
+ART_SIZE = (12, 14)
+
+# Badge centres of the power numbers above (opponent) and below (you) each location.
+LANE_OPP = [(187, 938), (540, 912), (893, 938)]
+LANE_ME = [(183, 1248), (540, 1222), (898, 1248)]
+# Location name bands: (x0, x1, y centre)
+LOC_NAME = [(40, 340, 1020), (392, 692, 995), (745, 1045, 1020)]
+LOC_TEXT = [(40, 340, 1055, 1205), (392, 692, 1030, 1180), (745, 1045, 1055, 1205)]
+# Power badges of your cards, per location, in play order.
+MY_SLOTS = [
+    [(158, 1316), (320, 1320), (158, 1520), (320, 1522)],
+    [(524, 1294), (679, 1294), (531, 1495), (684, 1497)],
+    [(888, 1320), (1040, 1320), (888, 1522), (1040, 1522)],
+]
+# Power badges of the opponent's cards (near row first).
+OPP_SLOTS = [
+    [(178, 704), (320, 704), (180, 515), (320, 518)],
+    [(529, 678), (667, 676), (530, 485), (662, 485)],
+    [(874, 702), (1018, 702), (874, 507), (1018, 507)],
+]
+ENERGY = (537, 2160)
+TURN_BOX = (845, 2165, 975, 2235)
+RETREAT_BOX = (20, 2100, 320, 2220)
+HAND_Y = (1735, 2060)       # band the hand occupies
+HAND_ART_Y = (1795, 1945)   # art rows used for matching cards in hand
+HAND_COST_TO_POWER = 173    # x distance between cost and power badge centres
+HAND_CARD_ART_W = 135       # left part of the art used for matching
+HAND_BADGE_Y = 1772         # cost badges sit around here (cards are fanned a little)
+
+
+# ---------------------------------------------------------------------------
+# Image helpers
+# ---------------------------------------------------------------------------
+
+class Screen:
+    """A screenshot with coordinates in the 1080x2316 reference frame."""
+
+    def __init__(self, img: Image.Image):
+        img = img.convert("RGB")
+        self.scale = img.width / REF_W
+        if abs(self.scale - 1) > 0.01:
+            img = img.resize((REF_W, round(img.height / self.scale)), Image.BILINEAR)
+        self.img = img
+        self.a = np.asarray(img)
+        # Taller or shorter phones: assume the board stays centred.
+        self.dy = (img.height - REF_H) // 2
+        self.aspect_ok = abs(img.height - REF_H) <= 40
+
+    def crop(self, x0, y0, x1, y1):
+        y0 += self.dy
+        y1 += self.dy
+        h, w = self.a.shape[:2]
+        return self.a[max(0, y0):min(h, y1), max(0, x0):min(w, x1)]
+
+    def crop_img(self, x0, y0, x1, y1):
+        return self.img.crop((x0, y0 + self.dy, x1, y1 + self.dy))
+
+
+def _orange(c: np.ndarray) -> np.ndarray:
+    c = c.astype(np.int16)
+    r, g, b = c[..., 0], c[..., 1], c[..., 2]
+    return (r > 195) & (g > 70) & (g < 205) & (b < 120) & (r - g > 45)
+
+
+def _box_sum(ii, y0, x0, h, w):
+    return ii[y0 + h, x0 + w] - ii[y0, x0 + w] - ii[y0 + h, x0] + ii[y0, x0]
+
+
+# How each kind of number is cropped: half width, top, bottom (relative to the
+# badge centre), max digits, brightness floor, and glyph height range as a
+# fraction of the crop height.
+BADGES = {
+    "lane": dict(hw=42, top=34, bottom=34, digits=2, floor=150, min_h=0.5, max_h=0.85),
+    "card": dict(hw=27, top=27, bottom=27, digits=2, floor=150, min_h=0.38, max_h=0.68),
+    "cost": dict(hw=30, top=34, bottom=40, digits=1, floor=140, min_h=0.38, max_h=0.66),
+    "power": dict(hw=34, top=36, bottom=40, digits=2, floor=140, min_h=0.36, max_h=0.66),
+    "energy": dict(hw=50, top=50, bottom=50, digits=2, floor=170, min_h=0.4, max_h=0.9),
+}
+
+
+def badge_crop(scr: Screen, kind, x, y):
+    k = BADGES[kind]
+    return scr.crop(x - k["hw"], y - k["top"], x + k["hw"], y + k["bottom"])
+
+
+def badge_glyphs(scr: Screen, kind, x, y):
+    k = BADGES[kind]
+    return glyphs(badge_crop(scr, kind, x, y), min_h=k["min_h"], max_h=k["max_h"], floor=k["floor"])
+
+
+def read_badge(scr: Screen, kind, x, y):
+    k = BADGES[kind]
+    return read_number(badge_crop(scr, kind, x, y), k["digits"], k["floor"],
+                       min_h=k["min_h"], max_h=k["max_h"])
+
+
+def find_badge(scr: Screen, cx, cy, search=(20, 16), bw=38, bh=42, ring=8):
+    """Find an orange power badge near (cx, cy). Returns (x, y, score) or None."""
+    sx, sy = search
+    x0, y0 = cx - sx - bw // 2 - ring, cy - sy - bh // 2 - ring
+    region = scr.crop(x0, y0, cx + sx + bw // 2 + ring + 1, cy + sy + bh // 2 + ring + 1)
+    if region.size == 0:
+        return None
+    m = _orange(region).astype(np.int32)
+    ii = np.zeros((m.shape[0] + 1, m.shape[1] + 1), np.int64)
+    ii[1:, 1:] = m.cumsum(0).cumsum(1)
+    best = None
+    H, W = m.shape
+    for yy in range(ring, H - bh - ring, 2):
+        for xx in range(ring, W - bw - ring, 2):
+            inner = _box_sum(ii, yy, xx, bh, bw) / (bw * bh)
+            outer_all = _box_sum(ii, yy - ring, xx - ring, bh + 2 * ring, bw + 2 * ring)
+            ring_frac = (outer_all - inner * bw * bh) / ((bw + 2 * ring) * (bh + 2 * ring) - bw * bh)
+            s = inner - 0.6 * ring_frac
+            if best is None or s > best[2]:
+                best = (x0 + xx + bw // 2, y0 + yy + bh // 2, s, inner)
+    if best is None or best[3] < 0.38 or best[2] < 0.2:
+        return None
+    return best[0], best[1], best[2]
+
+
+# ---------------------------------------------------------------------------
+# Card art
+# ---------------------------------------------------------------------------
+
+_art = None
+USER_ART_FILE = os.path.join(os.environ.get("SNAP_DATA_DIR") or DATA, "art_learned.npz")
+
+
+def _art_lib():
+    """Card art the reader knows: from the training screenshots plus cards it
+    learned by itself during play (see learn_art)."""
+    global _art
+    if _art is None:
+        full, left, names = [], [], []
+        for path in (ART_FILE, USER_ART_FILE):
+            if os.path.exists(path):
+                d = np.load(path, allow_pickle=False)
+                full.append(d["full"].astype(np.float32))
+                left.append(d["left"].astype(np.float32))
+                names += list(d["names"])
+        empty = np.zeros((0, ART_SIZE[1], ART_SIZE[0], 3), np.float32)
+        _art = (np.concatenate(full) if full else empty, np.concatenate(left) if left else empty,
+                [str(n) for n in names])
+    return _art
+
+
+def learn_art(name: str, full_crop: Image.Image):
+    """Remember what a card looks like (from a hand card identified by its stats)."""
+    global _art
+    full = art_thumb(full_crop)[None]
+    w, h = full_crop.size
+    left = art_thumb(full_crop.crop((0, 0, int(w * HAND_CARD_ART_W / (HAND_COST_TO_POWER - 10)), h)))[None]
+    names = [name]
+    if os.path.exists(USER_ART_FILE):
+        d = np.load(USER_ART_FILE, allow_pickle=False)
+        full = np.concatenate([d["full"].astype(np.float32), full])
+        left = np.concatenate([d["left"].astype(np.float32), left])
+        names = [str(n) for n in d["names"]] + names
+    np.savez_compressed(USER_ART_FILE, full=full.astype(np.uint8), left=left.astype(np.uint8),
+                        names=np.array(names))
+    _art = None
+
+
+def art_thumb(img: Image.Image) -> np.ndarray:
+    return np.asarray(img.convert("RGB").resize(ART_SIZE, Image.BOX)).astype(np.float32)
+
+
+def _z(a):
+    """Normalise brightness and contrast per colour channel (greyed-out cards still match)."""
+    m = a.mean(axis=(-3, -2), keepdims=True)
+    s = a.std(axis=(-3, -2), keepdims=True) + 1e-3
+    return (a - m) / s
+
+
+_zlib = {}
+
+
+def identify(img: Image.Image, part="full", allowed=None):
+    """Best matching card name for an art crop. Returns (name, distance); a correct
+    match is usually under 0.7, a card the reader doesn't know is around 0.9+."""
+    full, left, names = _art_lib()
+    if not names:
+        return None, 999.0
+    key = (part, id(full))
+    if key not in _zlib:
+        _zlib.clear()
+        _zlib[key] = _z(full if part == "full" else left)
+    d = np.abs(_zlib[key] - _z(art_thumb(img))).mean(axis=(1, 2, 3))
+    best_name, best_d = None, 999.0
+    for n, dist in zip(names, d):
+        if allowed is not None and n not in allowed:
+            continue
+        if dist < best_d:
+            best_name, best_d = n, float(dist)
+    return best_name, best_d
+
+
+def board_art_box(bx, by):
+    return (bx - 112, by + 18, bx - 12, by + 125)
+
+
+def hand_art_box(cost_x, by=1760):
+    return (cost_x + 5, by + 30, cost_x + HAND_COST_TO_POWER - 5, by + 190)
+
+
+# ---------------------------------------------------------------------------
+# Text (location names) via Tesseract, if installed
+# ---------------------------------------------------------------------------
+
+def _tesseract(img: Image.Image, psm=7):
+    exe = shutil.which("tesseract")
+    if not exe:
+        return None
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+        img.save(f.name)
+        try:
+            out = subprocess.run([exe, f.name, "-", "--psm", str(psm)], capture_output=True,
+                                 text=True, timeout=10).stdout
+        finally:
+            os.unlink(f.name)
+    return " ".join(out.split())
+
+
+def _white_text(c: np.ndarray, scale=2) -> Image.Image:
+    mn = c.min(axis=2)
+    img = Image.fromarray(((mn > 200) * 255).astype(np.uint8))
+    img = img.resize((img.width * scale, img.height * scale))
+    return ImageOps.invert(img)
+
+
+def match_location(raw: str):
+    """Snap OCR text to a known location name, else return the cleaned text."""
+    raw = raw.replace("’", "'").replace("‘", "'")
+    clean = "".join(ch for ch in raw if ch.isalnum() or ch in " '-").strip(" -'")
+    if not clean:
+        return None
+    from .locations import all_names
+    keys = {n.lower(): n for n in all_names()}
+    hit = difflib.get_close_matches(clean.lower(), list(keys), n=1, cutoff=0.75)
+    return keys[hit[0]] if hit else clean
+
+
+# ---------------------------------------------------------------------------
+# Board
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Board:
+    phase: str = "unknown"          # "my_turn", "not_my_turn", "game_over"
+    turn: int | None = None
+    energy: int | None = None
+    locations: list = field(default_factory=lambda: [None, None, None])
+    location_text: list = field(default_factory=lambda: ["", "", ""])
+    my_power: list = field(default_factory=lambda: [None, None, None])
+    opp_power: list = field(default_factory=lambda: [None, None, None])
+    my_cards: list = field(default_factory=lambda: [[], [], []])
+    opp_cards: list = field(default_factory=lambda: [[], [], []])
+    hand: list = field(default_factory=list)  # dicts: name, cost, power, match
+    problems: list = field(default_factory=list)
+
+    def to_state(self, deck_list):
+        """Engine input (see engine.game_from_state)."""
+        return {
+            "turn": self.turn,
+            "energy": self.energy if self.energy is not None else self.turn,
+            "locations": self.locations,
+            "my_cards": [[{"name": c["name"], "power": c["power"], "played_turn": c.get("played_turn")}
+                          for c in lane] for lane in self.my_cards],
+            "my_power": [p if p is not None else 0 for p in self.my_power],
+            "opp_power": [p if p is not None else 0 for p in self.opp_power],
+            "opp_count": [len(l) for l in self.opp_cards],
+            "opp_cards": [[c for c in lane] for lane in self.opp_cards],
+            "hand": [h["name"] for h in self.hand],
+            "hand_stats": {h["name"]: (h["cost"], h["power"]) for h in self.hand},
+            "deck_list": deck_list,
+        }
+
+    def summary(self):
+        lanes = []
+        for i, nm in enumerate(("L", "M", "R")):
+            loc = self.locations[i] or "?"
+            mine = ", ".join(f"{c['name']} {c['power']}" for c in self.my_cards[i]) or "-"
+            lanes.append(f"{nm} {loc}: you {self.my_power[i]} ({mine}) vs {self.opp_power[i]} "
+                         f"({len(self.opp_cards[i])} cards)")
+        hand = ", ".join(f"{h['name']} {h['cost']}/{h['power']}" for h in self.hand) or "-"
+        lines = [f"Phase {self.phase} · turn {self.turn} · energy {self.energy}", *lanes, f"Hand: {hand}"]
+        lines += [f"! {p}" for p in self.problems]
+        return "\n".join(lines)
+
+
+def _phase(scr: Screen) -> str:
+    c = scr.crop(*RETREAT_BOX).astype(np.int16)
+    r, g, b = c[..., 0], c[..., 1], c[..., 2]
+    red = ((r > 110) & (r > 2 * g) & (r > 2 * b)).mean()
+    return "in_game" if red > 0.04 else "game_over"
+
+
+def read_turn(scr: Screen):
+    """The turn number is the first digit of "t/6" on the End Turn button."""
+    from .digits import classify
+    gs = glyphs(scr.crop(*TURN_BOX), min_h=0.25, floor=170)
+    if not gs:
+        return None
+    d, dist = classify(gs[0])
+    if d is None or dist > 0.35 or not 1 <= d <= 8:
+        return None
+    return d
+
+
+HAND_PITCH = 228            # spacing of cards in a 4-card hand
+HAND_MATCH_MAX = 0.72       # art distance above which a hand card counts as unrecognised
+BOARD_MATCH_MAX = 0.8
+BOARD_DECK_MATCH_MAX = 0.9
+HAND_CENTRE_COST_X = 450.5  # cost-badge x of the middle of the hand
+
+
+def _hand_slots(n, pitch):
+    return [HAND_CENTRE_COST_X + (i - (n - 1) / 2) * pitch for i in range(n)]
+
+
+def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True):
+    """Find the cards in hand.
+
+    Cards whose art the reader knows are found by sliding along the hand and
+    matching art. The hand is evenly spaced and centred, so the gaps left over
+    show where any other cards are; those are read from their cost and power and
+    matched against your deck. When that match is unambiguous the reader learns
+    the card's art for next time.
+    """
+    problems = []
+    full, left, names = _art_lib()
+    picks = []
+    if names:
+        best = []
+        for x in range(20, REF_W - HAND_COST_TO_POWER - 10, 4):
+            crop = scr.crop_img(x + 5, HAND_ART_Y[0], x + 5 + HAND_CARD_ART_W, HAND_ART_Y[1])
+            nm, d = identify(crop, part="left", allowed=allowed)
+            best.append((d, x, nm))
+        for d, x, nm in sorted(best):
+            if d > HAND_MATCH_MAX:
+                break
+            if all(abs(x - px) >= 120 for _, px, _ in picks):
+                picks.append((d, x, nm))
+        picks.sort(key=lambda t: t[1])
+
+    xs = [x for _, x, _ in picks]
+    gaps = [b - a for a, b in zip(xs, xs[1:]) if 120 <= b - a <= 250]
+    measured = sorted(gaps)[len(gaps) // 2] if gaps else None
+
+    def readable(x):
+        cost, _ = read_badge(scr, "cost", int(round(x)), HAND_BADGE_Y)
+        power, _ = read_badge(scr, "power", int(round(x)) + HAND_COST_TO_POWER, HAND_BADGE_Y - 4)
+        return cost, power
+
+    layout = None
+    for n in range(max(1, len(picks)), 8):
+        pitch = measured or (HAND_PITCH if n <= 4 else max(120, (REF_W - 215) / (n - 1)))
+        slots = _hand_slots(n, pitch)
+        if not all(min(abs(x - sl) for sl in slots) < 30 for x in xs):
+            continue
+        extra = [sl for sl in slots if all(abs(sl - x) >= 30 for x in xs)]
+        reads = [(sl, *readable(sl)) for sl in extra]
+        if all(c is not None and p is not None for _, c, p in reads):
+            layout = reads
+            break
+    if layout is None:
+        layout = []
+        if picks:
+            problems.append("hand layout unclear; only recognised cards are listed")
+
+    cards = []
+    for d, x, nm in picks:
+        cost, power = readable(x)
+        base = deck_stats.get(nm)
+        cards.append({"name": nm, "cost": cost if cost is not None else (base[0] if base else None),
+                      "power": power if power is not None else (base[1] if base else None),
+                      "match": round(d, 1), "x": x})
+
+    from .cards import get_card
+    taken = {c["name"] for c in cards}
+    for sl, cost, power in layout:
+        cands = [n for n in (deck_list or []) if n not in taken
+                 and (get_card(n).cost, get_card(n).power) == (cost, power)]
+        if len(cands) == 1:
+            nm = cands[0]
+            if learn:
+                learn_art(nm, scr.crop_img(*hand_art_box(int(round(sl)))))
+        elif cands:
+            nm = cands[0]
+            problems.append(f"a {cost}/{power} card in hand could be {' or '.join(cands)}; assumed {nm}")
+        else:
+            nm = f"Unknown {cost}/{power}"
+            problems.append(f"didn't recognise a {cost}/{power} card in hand; treated as no ability")
+        taken.add(nm)
+        cards.append({"name": nm, "cost": cost, "power": power, "match": None, "x": int(round(sl))})
+    cards.sort(key=lambda c: c["x"])
+    return cards, problems
+
+
+def _band_key(c: np.ndarray) -> bytes:
+    small = np.asarray(Image.fromarray(c).resize((24, 6), Image.BOX)) // 32
+    return small.tobytes()
+
+
+def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=None,
+               read_location_text=True, deck_list=None, learn=True, location_names=None) -> Board:
+    """Read everything on screen. Pass the same ocr_cache dict between calls to
+    skip re-reading location names that haven't changed. location_names: text
+    already read from the three name bands by another OCR (the Android app uses
+    Google's); then Tesseract isn't needed."""
+    scr = Screen(img)
+    ocr_cache = ocr_cache if ocr_cache is not None else {}
+    b = Board()
+    deck_stats = deck_stats or {}
+    if not scr.aspect_ok:
+        b.problems.append("screen shape differs from the one this was tuned on; positions may be off")
+
+    if _phase(scr) == "game_over":
+        b.phase = "game_over"
+    else:
+        b.turn = read_turn(scr)
+        b.energy, _ = read_badge(scr, "energy", *ENERGY)
+        b.phase = "my_turn" if b.turn is not None or b.energy is not None else "not_my_turn"
+    if b.phase == "my_turn" and b.turn is None and b.energy is not None:
+        b.turn = min(6, b.energy)
+        b.problems.append("couldn't read the turn number; assumed turn = energy")
+
+    for i in range(3):
+        b.opp_power[i], _ = read_badge(scr, "lane", *LANE_OPP[i])
+        b.my_power[i], _ = read_badge(scr, "lane", *LANE_ME[i])
+        if b.opp_power[i] is None or b.my_power[i] is None:
+            b.problems.append(f"couldn't read power at location {i + 1}")
+
+        x0, x1, yc = LOC_NAME[i]
+        band = scr.crop(x0, yc - 28, x1, yc + 28)
+        key = (i, _band_key(band))
+        if location_names is not None:
+            raw = (location_names[i] or "").strip()
+            name = match_location(raw) if raw else None
+            if name and "reveal" in name.lower():
+                name = None
+            b.locations[i] = name
+            from .locations import get_location
+            b.location_text[i] = get_location(name).text if name else ""
+        elif key not in ocr_cache:
+            raw = _tesseract(_white_text(band))
+            name, text = None, ""
+            if raw is None:
+                b.problems.append("Tesseract isn't installed, so locations can't be read")
+            else:
+                name = match_location(raw)
+                if name and "reveal" in name.lower():
+                    name = None
+                if read_location_text and name and not is_known(name):
+                    tx0, tx1, ty0, ty1 = LOC_TEXT[i]
+                    text = _tesseract(_white_text(scr.crop(tx0, ty0, tx1, ty1)), psm=6) or ""
+            ocr_cache[key] = (name, text)
+        if location_names is None:
+            b.locations[i], b.location_text[i] = ocr_cache[key]
+
+        for (sx, sy) in MY_SLOTS[i]:
+            hit = find_badge(scr, sx, sy)
+            if not hit:
+                continue
+            bx, by, _ = hit
+            power, _ = read_badge(scr, "card", bx, by)
+            art = scr.crop_img(*board_art_box(bx, by))
+            nm, d = identify(art, "full", allowed_cards)
+            if (nm is None or d > BOARD_MATCH_MAX) and deck_list:
+                # Second chance: the closest of your own deck's cards, if reasonably close.
+                nm, d = identify(art, "full", set(deck_list))
+                if d > BOARD_DECK_MATCH_MAX:
+                    nm = None
+            if nm is None or d > BOARD_DECK_MATCH_MAX:
+                nm = f"Unknown ({power})"
+                b.problems.append(f"didn't recognise one of your cards at location {i + 1}; treated as no ability")
+            b.my_cards[i].append({"name": nm, "power": power, "match": round(d, 1)})
+        for (sx, sy) in OPP_SLOTS[i]:
+            hit = find_badge(scr, sx, sy)
+            if not hit:
+                continue
+            bx, by, _ = hit
+            power, _ = read_badge(scr, "card", bx, by)
+            b.opp_cards[i].append(power if power is not None else 0)
+
+    b.hand, probs = read_hand(scr, allowed_cards, deck_stats, deck_list, learn)
+    b.problems += probs
+    return b

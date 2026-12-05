@@ -1,0 +1,34 @@
+# Snap Advisor (Android app)
+
+Watches your Marvel Snap games and shows the best play in a floating bubble at
+the start of each of your turns.
+
+## Install
+
+1. Open the [latest release](../../releases/latest) on your phone and tap
+   **snap-advisor.apk**.
+2. Open the downloaded file. Android will ask you to allow installing apps from
+   this source (your browser or file manager). Allow it.
+3. If Play Protect warns about an unknown app, choose to install anyway.
+
+New builds install over the old one.
+
+## Use
+
+1. Open Snap Advisor, check your deck (one card per line, names as on Marvel
+   Snap Zone), and tap **Start**.
+2. The first time, allow **Display over other apps**, then tap Start again.
+3. Allow the screen recording. If asked, choose **Entire screen** (or the Marvel
+   Snap app).
+4. Open Marvel Snap. The bubble updates at the start of each turn. Tap it for
+   details, and drag it out of the way.
+5. Stop it from the app or its notification.
+
+## How it's built
+
+- `app/src/main/java/com/snapadvisor/`: Kotlin. Screen capture
+  (MediaProjection), the bubble, and location names read with Google ML Kit.
+- `app/src/main/python/`: the advisor itself (screen reading, card list,
+  engine), run inside the app with Chaquopy. `bridge.py` is the interface.
+- `.github/workflows/build.yml`: GitHub builds the APK on every push and
+  publishes it as the `latest` release.

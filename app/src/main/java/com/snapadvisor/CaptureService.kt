@@ -1,0 +1,265 @@
+package com.snapadvisor
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.WindowManager
+import com.chaquo.python.PyObject
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+
+/**
+ * Records the screen (with the user's permission), and about once a second hands
+ * the latest frame to the Python advisor. Advice appears in the floating bubble.
+ */
+class CaptureService : Service() {
+
+    companion object {
+        const val EXTRA_CODE = "code"
+        const val EXTRA_DATA = "data"
+        private const val CHANNEL = "snap_advisor"
+        private const val TAG = "SnapAdvisor"
+
+        @Volatile
+        var running = false
+    }
+
+    private var projection: MediaProjection? = null
+    private var display: VirtualDisplay? = null
+    private var reader: ImageReader? = null
+    private var overlay: Overlay? = null
+    private var thread: HandlerThread? = null
+    private var worker: Thread? = null
+    private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+    private val ocrCache = HashMap<Int, String>()
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Must go first: Android stops apps that start a foreground service without showing it.
+        startForegroundNow()
+        if (intent == null || running) return START_NOT_STICKY
+
+        val code = intent.getIntExtra(EXTRA_CODE, 0)
+        val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION") intent.getParcelableExtra(EXTRA_DATA)
+        }
+        if (data == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val mp = mpm.getMediaProjection(code, data)
+        projection = mp
+
+        val ht = HandlerThread("capture").also { it.start() }
+        thread = ht
+        val handler = Handler(ht.looper)
+        mp.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                stopSelf()
+            }
+        }, handler)
+
+        val (w, h, dpi) = screenSize()
+        val ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        reader = ir
+        display = mp.createVirtualDisplay(
+            "snap-advisor", w, h, dpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, ir.surface, null, handler
+        )
+
+        overlay = Overlay(this).also {
+            it.show()
+            it.setStatus("Snap Advisor: getting ready…")
+        }
+        running = true
+        worker = Thread({ loop(w, h) }, "advisor").also { it.start() }
+        return START_NOT_STICKY
+    }
+
+    private fun startForegroundNow() {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL, "Snap Advisor", NotificationManager.IMPORTANCE_LOW)
+        )
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+        )
+        val n = Notification.Builder(this, CHANNEL)
+            .setContentTitle("Snap Advisor is watching")
+            .setContentText("Tap to stop or change your deck.")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(1, n)
+        }
+    }
+
+    private fun screenSize(): Triple<Int, Int, Int> {
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val dpi = resources.displayMetrics.densityDpi
+        val bounds: Rect = if (Build.VERSION.SDK_INT >= 30) {
+            wm.maximumWindowMetrics.bounds
+        } else {
+            val m = DisplayMetrics()
+            @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(m)
+            Rect(0, 0, m.widthPixels, m.heightPixels)
+        }
+        return Triple(bounds.width(), bounds.height(), dpi)
+    }
+
+    /** Runs on its own thread: start Python, then read a frame about once a second. */
+    private fun loop(w: Int, h: Int) {
+        val bridge: PyObject
+        try {
+            if (!Python.isStarted()) Python.start(AndroidPlatform(this))
+            bridge = Python.getInstance().getModule("bridge")
+            overlay?.setStatus("Snap Advisor: loading cards…")
+            val msg = bridge.callAttr("start", filesDir.absolutePath, MainActivity.deckJson(this)).toString()
+            Log.i(TAG, msg)
+            overlay?.setStatus("Snap Advisor: watching…\nAdvice appears when your turn starts.")
+        } catch (e: Throwable) {
+            Log.e(TAG, "start failed", e)
+            overlay?.setAdvice("Snap Advisor couldn't start (tap)", e.toString())
+            return
+        }
+
+        val frameFile = File(cacheDir, "frame.jpg")
+        while (running) {
+            try {
+                Thread.sleep(900)
+                val frame = grab(w, h) ?: continue
+                FileOutputStream(frameFile).use { frame.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                val names = readLocationNames(frame)
+                frame.recycle()
+                val out = JSONObject(bridge.callAttr("analyze", frameFile.absolutePath, names).toString())
+                when (out.optString("state")) {
+                    "advice" -> overlay?.setAdvice(out.optString("short"), out.optString("long"))
+                    "game_over" -> overlay?.setStatus("Snap Advisor: match over. Watching for the next one…")
+                    "error" -> {
+                        Log.e(TAG, out.optString("error"))
+                        overlay?.setAdvice("Snap Advisor hit an error (tap)", out.optString("error"))
+                    }
+                }
+            } catch (e: InterruptedException) {
+                break
+            } catch (e: Throwable) {
+                Log.e(TAG, "frame failed", e)
+            }
+        }
+    }
+
+    /** The latest screen frame, cropped to the screen size (rows can be padded). */
+    private fun grab(w: Int, h: Int): Bitmap? {
+        val image = reader?.acquireLatestImage() ?: return null
+        try {
+            val plane = image.planes[0]
+            val pixelStride = plane.pixelStride
+            val rowPadding = plane.rowStride - pixelStride * w
+            val padded = Bitmap.createBitmap(w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888)
+            padded.copyPixelsFromBuffer(plane.buffer)
+            if (rowPadding == 0) return padded
+            val cropped = Bitmap.createBitmap(padded, 0, 0, w, h)
+            padded.recycle()
+            return cropped
+        } finally {
+            image.close()
+        }
+    }
+
+    /**
+     * Read the three location names with Google's on-device text reader. Positions
+     * are the advisor's (measured on a 1080-wide screen) scaled to this screen.
+     * A name is only re-read when its part of the screen changes.
+     */
+    private fun readLocationNames(frame: Bitmap): String {
+        val bands = arrayOf(intArrayOf(40, 340, 1020), intArrayOf(392, 692, 995), intArrayOf(745, 1045, 1020))
+        val s = frame.width / 1080f
+        val dy = (frame.height / s - 2316f) / 2f
+        val names = JSONArray()
+        for ((i, b) in bands.withIndex()) {
+            val x0 = (b[0] * s).toInt()
+            val x1 = (b[1] * s).toInt()
+            val y0 = ((b[2] - 28 + dy) * s).toInt().coerceAtLeast(0)
+            val y1 = ((b[2] + 28 + dy) * s).toInt().coerceAtMost(frame.height)
+            if (x1 <= x0 || y1 <= y0) {
+                names.put("")
+                continue
+            }
+            val band = Bitmap.createBitmap(frame, x0, y0, x1 - x0, y1 - y0)
+            val key = 31 * i + fingerprint(band)
+            val text = ocrCache.getOrPut(key) {
+                try {
+                    Tasks.await(recognizer.process(InputImage.fromBitmap(band, 0))).text.replace("\n", " ")
+                } catch (e: Throwable) {
+                    ""
+                }
+            }
+            if (ocrCache.size > 200) ocrCache.clear()
+            band.recycle()
+            names.put(text)
+        }
+        return names.toString()
+    }
+
+    private fun fingerprint(b: Bitmap): Int {
+        val small = Bitmap.createScaledBitmap(b, 24, 6, true)
+        val px = IntArray(24 * 6)
+        small.getPixels(px, 0, 24, 0, 0, 24, 6)
+        small.recycle()
+        var hash = 17
+        for (p in px) {
+            // coarse colour so tiny animation flicker doesn't count as a change
+            val r = (p shr 16 and 0xFF) / 32
+            val g = (p shr 8 and 0xFF) / 32
+            val bl = (p and 0xFF) / 32
+            hash = hash * 31 + (r * 64 + g * 8 + bl)
+        }
+        return hash
+    }
+
+    override fun onDestroy() {
+        running = false
+        worker?.interrupt()
+        overlay?.remove()
+        display?.release()
+        reader?.close()
+        projection?.stop()
+        thread?.quitSafely()
+        super.onDestroy()
+    }
+}

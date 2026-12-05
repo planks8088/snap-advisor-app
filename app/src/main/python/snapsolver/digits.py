@@ -1,0 +1,239 @@
+"""Read the numbers Snap draws in its badges (power, cost, energy, turn).
+
+The numbers are white (or green when buffed) with a dark outline, on badges
+whose colour and brightness vary. Each crop is thresholded on its own, split
+into glyphs, and each glyph is matched against templates learned from real
+screenshots (snapsolver/data/digits.npz).
+"""
+from __future__ import annotations
+
+import os
+
+import numpy as np
+
+DATA = os.path.join(os.path.dirname(__file__), "data")
+TEMPLATE_FILE = os.path.join(DATA, "digits.npz")
+GLYPH_H, GLYPH_W = 28, 22
+
+_templates = None
+
+
+def _otsu(values: np.ndarray) -> float:
+    hist, edges = np.histogram(values, bins=64, range=(0, 256))
+    total = hist.sum()
+    if total == 0:
+        return 128.0
+    sum_all = (hist * edges[:-1]).sum()
+    w0 = s0 = 0.0
+    best, best_t = -1.0, 128.0
+    for i in range(64):
+        w0 += hist[i]
+        if w0 == 0 or w0 == total:
+            continue
+        s0 += hist[i] * edges[i]
+        m0 = s0 / w0
+        m1 = (sum_all - s0) / (total - w0)
+        between = w0 * (total - w0) * (m0 - m1) ** 2
+        if between > best:
+            best, best_t = between, edges[i + 1]
+    return best_t
+
+
+def digit_mask(crop: np.ndarray, floor: int = 150) -> np.ndarray:
+    """Pixels that belong to the number: bright white-ish, or bright green."""
+    c = crop.astype(np.int16)
+    r, g, b = c[..., 0], c[..., 1], c[..., 2]
+    mn = c.min(axis=2)
+    h, w = mn.shape
+    inner = mn[h // 6: h - h // 6, w // 6: w - w // 6]
+    t = max(floor, _otsu(inner.ravel()))
+    white = mn > t
+    green = (g - np.maximum(r, b) > 60) & (g > 150)
+    return white | green
+
+
+def _components(mask: np.ndarray):
+    """4-connected components without scipy: returns list of (ys, xs)."""
+    h, w = mask.shape
+    seen = np.zeros_like(mask, dtype=bool)
+    comps = []
+    ys, xs = np.nonzero(mask)
+    for y0, x0 in zip(ys, xs):
+        if seen[y0, x0]:
+            continue
+        stack = [(y0, x0)]
+        seen[y0, x0] = True
+        py, px = [], []
+        while stack:
+            y, x = stack.pop()
+            py.append(y)
+            px.append(x)
+            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    stack.append((ny, nx))
+        comps.append((np.array(py), np.array(px)))
+    return comps
+
+
+def glyphs(crop: np.ndarray, min_h: float = 0.3, max_h: float = 0.95, floor: int = 150):
+    """Split a badge crop into glyph images (left to right)."""
+    mask = digit_mask(crop, floor)
+    h, w = mask.shape
+    out = []
+    for ys, xs in _components(mask):
+        y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+        gh, gw = y1 - y0, x1 - x0
+        if gh < min_h * h or gh > max_h * h or len(ys) < 12:
+            continue
+        if y0 == 0 or x0 == 0 or y1 == h or x1 == w:
+            continue  # touches the edge: badge border or background, not a digit
+        cx = (x0 + x1) / 2
+        if not (0.12 * w <= cx <= 0.88 * w):
+            continue  # the glowing rim of the badge, not a digit
+        if gw < 0.3 * gh:
+            continue  # a thin sliver of rim or frame
+        if gw < 0.42 * gh and not (0.3 * w <= cx <= 0.7 * w) and len(ys) < 0.45 * gh * gw:
+            continue  # the curved glowing rim at the badge's side (thin arc, mostly empty box)
+        g = np.zeros((gh, gw), dtype=bool)
+        g[ys - y0, xs - x0] = True
+        # Two digits fused together: split at the thinnest column.
+        if gw > 1.05 * gh:
+            cols = g.sum(axis=0)
+            lo, hi = int(gw * 0.3), int(gw * 0.7)
+            cut = lo + int(np.argmin(cols[lo:hi]))
+            out.append((x0, g[:, :cut]))
+            out.append((x0 + cut, g[:, cut:]))
+        else:
+            out.append((x0, g))
+    out.sort(key=lambda t: t[0])
+    if out:
+        # Digits of one number share a height; drop shorter specks.
+        tallest = max(g.shape[0] for _, g in out)
+        out = [(x, g) for x, g in out if g.shape[0] >= 0.8 * tallest]
+    return [g for _, g in out]
+
+
+def normalize(g: np.ndarray) -> np.ndarray:
+    """Scale a glyph to a fixed height, keep its aspect, centre it in a fixed box."""
+    gh, gw = g.shape
+    scale = GLYPH_H / gh
+    nw = max(1, min(GLYPH_W, int(round(gw * scale))))
+    yi = np.clip((np.arange(GLYPH_H) / scale).astype(int), 0, gh - 1)
+    xi = np.clip((np.arange(nw) * gw / nw).astype(int), 0, gw - 1)
+    small = g[yi][:, xi]
+    box = np.zeros((GLYPH_H, GLYPH_W), dtype=np.float32)
+    off = (GLYPH_W - nw) // 2
+    box[:, off:off + nw] = small
+    return box
+
+
+def holes(g: np.ndarray):
+    """Enclosed holes of a glyph: (count, centre y of the biggest, its height), both as fractions."""
+    h, w = g.shape
+    bg = ~np.pad(g, 1)
+    comps = _components(bg)
+    inner = []
+    for ys, xs in comps:
+        if ys.min() == 0 or xs.min() == 0 or ys.max() == h + 1 or xs.max() == w + 1:
+            continue
+        if len(ys) < max(4, 0.01 * h * w):
+            continue
+        inner.append((len(ys), ys))
+    if not inner:
+        return 0, 0.5, 0.0
+    inner.sort(key=lambda t: -t[0])
+    ys = inner[0][1] - 1
+    return len(inner), float(ys.mean() / h), float((ys.max() - ys.min() + 1) / h)
+
+
+def _blur(a):
+    p = np.pad(a, 1, mode="edge")
+    return sum(p[dy:dy + a.shape[0], dx:dx + a.shape[1]] for dy in range(3) for dx in range(3)) / 9.0
+
+
+def _load():
+    global _templates
+    if _templates is None:
+        if os.path.exists(TEMPLATE_FILE):
+            d = np.load(TEMPLATE_FILE)
+            _templates = (d["glyphs"], d["labels"], d["aspects"], d["holes"])
+        else:
+            _templates = (np.zeros((0, GLYPH_H, GLYPH_W), np.float32), np.zeros(0, int), np.zeros(0),
+                          np.zeros((0, 3)))
+    return _templates
+
+
+def classify(g: np.ndarray):
+    """Return (digit, distance). Lower distance = more confident."""
+    glyph_set, labels, aspects, hole_f = _load()
+    if len(labels) == 0:
+        return None, 1.0
+    n = _blur(normalize(g))
+    asp = g.shape[1] / g.shape[0]
+    hc, hy, hh = holes(g)
+    dist = (np.abs(glyph_set - n).mean(axis=(1, 2)) + 0.5 * np.abs(aspects - asp)
+            + 0.25 * (hole_f[:, 0] != hc) + 0.3 * np.abs(hole_f[:, 1] - hy) + 0.3 * np.abs(hole_f[:, 2] - hh))
+    i = int(np.argmin(dist))
+    return int(labels[i]), float(dist[i])
+
+
+def read_number(crop: np.ndarray, max_digits: int = 2, floor: int = 150, max_dist: float = 0.35,
+                min_h: float = 0.3, max_h: float = 0.95):
+    """Read a 0-99 number from a badge crop. Returns (value or None, confidence 0-1)."""
+    gs = glyphs(crop, min_h=min_h, max_h=max_h, floor=floor)
+    if not gs:
+        return None, 0.0
+    if len(gs) > max_digits:
+        # keep the tallest glyphs (stray specks are smaller), in reading order
+        keep = sorted(sorted(range(len(gs)), key=lambda i: -gs[i].shape[0])[:max_digits])
+        gs = [gs[i] for i in keep]
+    digits, worst = [], 0.0
+    for g in gs:
+        d, dist = classify(g)
+        if d is None or dist > max_dist:
+            return None, 0.0
+        digits.append(d)
+        worst = max(worst, dist)
+    value = int("".join(str(d) for d in digits))
+    return value, max(0.0, 1.0 - worst / max_dist)
+
+
+def _shift(a, dy, dx):
+    out = np.zeros_like(a)
+    h, w = a.shape
+    out[max(0, dy):h + min(0, dy), max(0, dx):w + min(0, dx)] = a[max(0, -dy):h - max(0, dy), max(0, -dx):w - max(0, dx)]
+    return out
+
+
+def _variants(g):
+    """Small distortions of a glyph so a few samples cover more renderings."""
+    yield g
+    p = np.pad(g, 1)
+    grown = p | _shift(p, 1, 0) | _shift(p, -1, 0) | _shift(p, 0, 1) | _shift(p, 0, -1)
+    yield grown[1:-1, 1:-1]
+    thin = p & _shift(p, 1, 0) & _shift(p, -1, 0) & _shift(p, 0, 1) & _shift(p, 0, -1)
+    if thin.sum() > 0.4 * g.sum():
+        yield thin[1:-1, 1:-1]
+    h, w = g.shape
+    for k in (-0.08, 0.08):  # more or less italic
+        extra = int(abs(k) * h) + 1
+        sheared = np.zeros((h, w + extra), dtype=bool)
+        for y in range(h):
+            off = int(abs(k) * ((h - y) if k > 0 else y))
+            sheared[y, off:off + w] = g[y]
+        cols = np.nonzero(sheared.any(axis=0))[0]
+        yield sheared[:, cols.min():cols.max() + 1]
+
+
+def save_templates(samples):
+    """samples: list of (glyph bool array, label)."""
+    os.makedirs(DATA, exist_ok=True)
+    samples = [(v, l) for g, l in samples for v in _variants(g)]
+    gl = np.stack([_blur(normalize(g)) for g, _ in samples]).astype(np.float32)
+    lb = np.array([l for _, l in samples], dtype=int)
+    asp = np.array([g.shape[1] / g.shape[0] for g, _ in samples])
+    hf = np.array([holes(g) for g, _ in samples], dtype=np.float32)
+    np.savez_compressed(TEMPLATE_FILE, glyphs=gl, labels=lb, aspects=asp, holes=hf)
+    global _templates
+    _templates = None
