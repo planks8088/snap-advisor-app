@@ -34,16 +34,21 @@ def start(files_dir, deck_json):
     return "\n".join(status)
 
 
-def analyze(jpeg_path, names_json, stable=False):
+def analyze(jpeg_path, names_json, stable=False, progress=None):
+    """progress: optional object with report(str), told when a new turn's advice starts."""
     try:
+        _state["session"].on_think = (lambda t: progress.report(t)) if progress is not None else None
         from PIL import Image
         from snapsolver.vision import read_board
 
         img = Image.open(jpeg_path)
         img.load()
         names = json.loads(names_json) if names_json else None
+        button = None
+        if names and len(names) > 3:   # 4th entry: the End Turn button's text
+            button, names = names[3], names[:3]
         board = read_board(img, deck_stats=_state["stats"], deck_list=_state["deck"],
-                           location_names=names)
+                           location_names=names, button_text=button)
         state, adv = _state["session"].feed(board, assume_stable=bool(stable))
         out = {"state": state, "turn": board.turn, "phase": board.phase}
         if state == "advice":

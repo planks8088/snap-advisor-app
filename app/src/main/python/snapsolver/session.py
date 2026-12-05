@@ -91,6 +91,12 @@ def _key(board):
             tuple(tuple(c["name"] for c in lane) for lane in board.my_cards))
 
 
+def _last_turn(board):
+    """6, or 7 with Limbo."""
+    from .locations import get_location
+    return max([6] + [get_location(n).last_turn or 6 for n in board.locations if n])
+
+
 class Session:
     def __init__(self, deck, model, calibration=None, time_limit=None):
         self.deck = deck
@@ -113,15 +119,17 @@ class Session:
         """Turns go 1, 2, 3... so once a match is followed from the start, a change
         in the turn digit means "next turn", whatever the digit was read as. Energy
         is normally the turn number; a different reading is only believed when clear."""
-        raw = board.turn
+        raw = "final" if board.final else board.turn
         empty = not any(board.my_cards) and not any(board.opp_cards) and not any(board.my_power or [])
         if empty and raw == 1 and self.turn is not None and self.turn > 1:
             # The end screen was missed: this is a new match.
             self.played_turn, self.prev_turn_cards, self.advised_turn = {}, None, None
             self.turn = None
-        clear = (raw is not None and board.turn_conf >= 0.6 and 1 <= raw <= 7
+        clear = (isinstance(raw, int) and board.turn_conf >= 0.6 and 1 <= raw <= 7
                  and (self.turn is None or raw >= self.turn))
-        if clear:
+        if board.final:
+            turn = _last_turn(board)  # "Final Turn" on the End Turn button
+        elif clear:
             turn = raw  # read clearly: believe it (also catches turns the app missed)
         elif self.turn is not None and raw != self.raw_turn:
             turn = min(7, self.turn + 1)
@@ -158,7 +166,7 @@ class Session:
                     self.model = self.calibration.adjust(self.base_model)
             self.reset()
             return ("game_over" if was_playing else "waiting"), None
-        if board.phase != "my_turn" or board.turn is None:
+        if board.phase != "my_turn" or (board.turn is None and not board.final):
             return "waiting", None
 
         key = _key(board)
@@ -166,7 +174,8 @@ class Session:
         self.last_key = key
         if not stable:
             return "waiting", None
-        if board.turn == self.raw_turn and self.turn == self.advised_turn:
+        raw = "final" if board.final else board.turn
+        if raw == self.raw_turn and self.turn == self.advised_turn:
             return "waiting", None
         self._fix_turn_and_energy(board)
         if board.turn == self.advised_turn:
@@ -184,6 +193,11 @@ class Session:
                 c["played_turn"] = self.played_turn.get((i, j, c["name"]))
 
         self.advised_turn = board.turn
+        if getattr(self, "on_think", None):
+            try:
+                self.on_think(f"Thinking…\n(turn {board.turn}, {board.energy} energy)")
+            except Exception:
+                pass
         notes = list(board.problems)
         g = game_from_state(board.to_state(self.deck), notes=notes)
         adv = advise(g, model=self.model, notes=notes, time_limit=self.time_limit)

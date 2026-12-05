@@ -1212,9 +1212,14 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
         scored.sort(key=lambda x: -x[0])
         plays = [p for _, p in scored[:prefilter]]
 
+    # With a time limit (the phone), spend at most about half of it on the first look
+    # at every play, then shorten the first look for the rest.
     options = [Option(p) for p in plays]
     for o in options:
-        _run(g, o, model, 0, quick)
+        n = quick
+        if time_limit and time.time() - t0 > 0.5 * time_limit:
+            n = max(12, quick // 4)
+        _run(g, o, model, 0, n)
     options.sort(key=lambda o: -o.score)
 
     # The best few get more games, in rounds; a play that's clearly behind the
@@ -1226,8 +1231,13 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
         if time_limit and time.time() - t0 > time_limit:
             break
         step = min(100, deep - done)
+        if time_limit:   # keep a round within the time left
+            spent = time.time() - t0
+            per_game = spent / max(1, sum(o.n for o in options))
+            left = time_limit - spent
+            step = max(20, min(step, int(left / max(per_game, 1e-6) / len(finalists))))
         for o in finalists:
-            _run(g, o, model, done, done + step)
+            _run(g, o, model, o.n, o.n + step)
         done += step
         finalists.sort(key=lambda o: -o.score)
         lead = finalists[0]
@@ -1235,7 +1245,8 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
         keep_now = [lead] + [o for o in finalists[1:] if lead.score - o.score <= 3.5 * se]
         dropped += [o for o in finalists if o not in keep_now]
         finalists = keep_now
-    if len(finalists) == 1 and finalists[0].n < min(deep, 200):
+    if len(finalists) == 1 and finalists[0].n < min(deep, 200) and not (
+            time_limit and time.time() - t0 > time_limit):
         _run(g, finalists[0], model, finalists[0].n, min(deep, 200))
     finalists.sort(key=lambda o: (-o.score, -o.n))
     dropped.sort(key=lambda o: -o.score)

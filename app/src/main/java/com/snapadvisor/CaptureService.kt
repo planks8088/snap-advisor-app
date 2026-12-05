@@ -161,6 +161,12 @@ class CaptureService : Service() {
         }
 
         val frameFile = File(cacheDir, "frame.jpg")
+        // Shows "Thinking…" in the bubble while a new turn's advice is worked out.
+        val thinking = object : ProgressListener {
+            override fun report(text: String) {
+                overlay?.setStatus(text)
+            }
+        }
         var previous: IntArray? = null   // thumbnail of the last frame
         var analysed: IntArray? = null   // thumbnail of the last frame that was read
         while (running) {
@@ -182,7 +188,7 @@ class CaptureService : Service() {
                 FileOutputStream(frameFile).use { frame.compress(Bitmap.CompressFormat.JPEG, 92, it) }
                 val names = readLocationNames(frame)
                 frame.recycle()
-                val out = JSONObject(bridge.callAttr("analyze", frameFile.absolutePath, names, true).toString())
+                val out = JSONObject(bridge.callAttr("analyze", frameFile.absolutePath, names, true, thinking).toString())
                 when (out.optString("state")) {
                     "advice" -> {
                         overlay?.setAdvice(out.optString("short"), out.optString("long"))
@@ -272,7 +278,26 @@ class CaptureService : Service() {
             band.recycle()
             names.put(text)
         }
+        names.put(readButton(frame, s, dy))
         return names.toString()
+    }
+
+    /** Text on the End Turn button: "End Turn 5/6", "End Turn Final Turn", ... */
+    private fun readButton(frame: Bitmap, s: Float, dy: Float): String {
+        val x0 = (720 * s).toInt().coerceAtLeast(0)
+        val x1 = (1075 * s).toInt().coerceAtMost(frame.width)
+        val y0 = ((2090 + dy) * s).toInt().coerceAtLeast(0)
+        val y1 = ((2280 + dy) * s).toInt().coerceAtMost(frame.height)
+        if (x1 <= x0 || y1 <= y0) return ""
+        val band = Bitmap.createBitmap(frame, x0, y0, x1 - x0, y1 - y0)
+        // Not cached: "5/6" and "6/6" look alike to the coarse fingerprint.
+        val text = try {
+            Tasks.await(recognizer.process(InputImage.fromBitmap(band, 0))).text.replace("\n", " ")
+        } catch (e: Throwable) {
+            ""
+        }
+        band.recycle()
+        return text
     }
 
     /** A tiny greyscale copy of the frame, for spotting whether anything changed. */

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import difflib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -304,6 +305,7 @@ class Board:
     energy: int | None = None
     turn_conf: float = 0.0
     energy_conf: float = 0.0
+    final: bool = False             # the End Turn button says "FINAL TURN" instead of "t/6"
     locations: list = field(default_factory=lambda: [None, None, None])
     location_text: list = field(default_factory=lambda: ["", "", ""])
     my_power: list = field(default_factory=lambda: [None, None, None])
@@ -359,12 +361,27 @@ def _phase(scr: Screen) -> str:
     return "in_game" if red > 0.04 else "game_over"
 
 
+def parse_button(text):
+    """The End Turn button's text, as read by the phone's text recognition:
+    a turn number, "final", or None (no usable text)."""
+    if not text or not text.strip():
+        return None
+    t = text.lower().replace("\n", " ")
+    if "final" in t:
+        return "final"
+    m = re.search(r"([1-8])\s*/\s*[0-9a-z]", t)
+    if m:
+        return int(m.group(1))
+    return None   # anything else: fall back to reading the digit from the image
+
+
 def read_turn(scr: Screen):
     """The turn number is the first digit of "t/6" on the End Turn button.
     Returns (turn or None, confidence 0-1)."""
     from .digits import classify
     gs = glyphs(scr.crop(*TURN_BOX), min_h=0.25, floor=170)
-    if not gs:
+    if not gs or len(gs) >= 3:
+        # 3 or more shapes: words ("FINAL TURN", or waiting for the opponent), not "t/6"
         return None, 0.0
     d, dist = classify(gs[0])
     if d is None or dist > 0.35 or not 1 <= d <= 8:
@@ -523,7 +540,8 @@ def _band_key(c: np.ndarray) -> bytes:
 
 
 def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=None,
-               read_location_text=True, deck_list=None, learn=True, location_names=None) -> Board:
+               read_location_text=True, deck_list=None, learn=True, location_names=None,
+               button_text=None) -> Board:
     """Read everything on screen. Pass the same ocr_cache dict between calls to
     skip re-reading location names that haven't changed. location_names: text
     already read from the three name bands by another OCR (the Android app uses
@@ -540,9 +558,15 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
     else:
         b.turn, b.turn_conf = read_turn(scr)
         b.energy, b.energy_conf = read_badge(scr, "energy", *ENERGY)
-        # Your turn to play when "t/6" shows on the End Turn button (it says
-        # something else while waiting for the opponent).
-        b.phase = "my_turn" if b.turn is not None else "not_my_turn"
+        # The phone also reads the End Turn button's text ("End Turn 5/6", "End Turn
+        # Final Turn", or something else while waiting for the opponent).
+        btn = parse_button(button_text)
+        if btn == "final":
+            b.turn, b.turn_conf, b.final = None, 1.0, True
+        elif isinstance(btn, int):
+            b.turn, b.turn_conf = btn, 1.0
+        # Your turn to play when "t/6" (or "Final Turn") shows on the End Turn button.
+        b.phase = "my_turn" if b.turn is not None or b.final else "not_my_turn"
     if b.turn is not None and b.energy is not None and b.energy > b.turn + 1:
         # More than one bonus energy is rare; a misread digit is likelier.
         b.problems.append(f"read energy as {b.energy} on turn {b.turn}; used {b.turn}")
