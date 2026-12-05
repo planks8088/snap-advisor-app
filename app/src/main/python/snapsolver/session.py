@@ -59,6 +59,10 @@ class Session:
         is normally the turn number; a different reading is only believed when clear."""
         raw = board.turn
         empty = not any(board.my_cards) and not any(board.opp_cards) and not any(board.my_power or [])
+        if empty and raw == 1 and self.turn is not None and self.turn > 1:
+            # The end screen was missed: this is a new match.
+            self.played_turn, self.prev_turn_cards, self.advised_turn = {}, None, None
+            self.turn = None
         if self.turn is not None and raw != self.raw_turn:
             turn = self.turn + 1
         elif self.turn is not None:

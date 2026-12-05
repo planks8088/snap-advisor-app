@@ -285,8 +285,8 @@ def match_location(raw: str):
     """Snap OCR text to a known location name, else return the cleaned text."""
     raw = raw.replace("’", "'").replace("‘", "'")
     clean = "".join(ch for ch in raw if ch.isalnum() or ch in " '-").strip(" -'")
-    if not clean:
-        return None
+    if len(clean.replace(" ", "")) < 4:
+        return None  # an unrevealed location, or noise
     from .locations import all_names
     keys = {n.lower(): n for n in all_names()}
     hit = difflib.get_close_matches(clean.lower(), list(keys), n=1, cutoff=0.75)
@@ -343,7 +343,16 @@ class Board:
         return "\n".join(lines)
 
 
+ORB_BOX = (477, 2100, 597, 2220)
+
+
 def _phase(scr: Screen) -> str:
+    """"in_game" while the blue energy orb is on screen; "game_over" when neither
+    the orb nor the Retreat button is (the end screen). Retreat alone isn't enough:
+    it isn't shown on turn 1."""
+    orb = scr.crop(*ORB_BOX).astype(np.int16)
+    if orb.size and orb[..., 1].mean() > 80 and orb[..., 2].mean() > 180:
+        return "in_game"
     c = scr.crop(*RETREAT_BOX).astype(np.int16)
     r, g, b = c[..., 0], c[..., 1], c[..., 2]
     red = ((r > 110) & (r > 2 * g) & (r > 2 * b)).mean()
@@ -363,6 +372,8 @@ def read_turn(scr: Screen):
     return d, max(0.0, 1.0 - dist / 0.35)
 
 
+TOKENS = ["Rock", "Squirrel", "Sentinel", "DoomBot", "Broodling", "Demon", "Drone", "Ninja",
+          "Raptor", "Monster", "Pizza Slice", "Chimichanga", "Vibranium", "Djinn"]
 HAND_PITCH = 228            # spacing of cards in a 4-card hand
 HAND_MATCH_MAX = 0.72       # art distance above which a hand card counts as unrecognised
 BOARD_MATCH_MAX = 0.8
@@ -444,6 +455,9 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True):
     for sl, cost, power in layout:
         cands = [n for n in (deck_list or []) if n not in taken
                  and (get_card(n).cost, get_card(n).power) == (cost, power)]
+        if not cands:
+            # Cards that locations and abilities create (Rocks from Subterranea, etc.)
+            cands = [n for n in TOKENS if (get_card(n).cost, get_card(n).power) == (cost, power)]
         if len(cands) == 1:
             nm = cands[0]
             if learn:
@@ -483,7 +497,9 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
     else:
         b.turn, b.turn_conf = read_turn(scr)
         b.energy, b.energy_conf = read_badge(scr, "energy", *ENERGY)
-        b.phase = "my_turn" if b.turn is not None or b.energy is not None else "not_my_turn"
+        # Your turn to play when "t/6" shows on the End Turn button (it says
+        # something else while waiting for the opponent).
+        b.phase = "my_turn" if b.turn is not None else "not_my_turn"
     if b.turn is not None and b.energy is not None and b.energy > b.turn + 1:
         # More than one bonus energy is rare; a misread digit is likelier.
         b.problems.append(f"read energy as {b.energy} on turn {b.turn}; used {b.turn}")
