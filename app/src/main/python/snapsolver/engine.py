@@ -108,52 +108,63 @@ def _repeat(g, sli):
     return 2 if ld.ongoing_repeat else 1
 
 
-def card_power_raw(g, li, inst):
+def _sources(g):
+    """Your revealed cards with Ongoing effects, as (lane, card, repeat). Most boards
+    have none or one, so collecting them once makes every power sum cheap."""
+    out = []
+    for sli, lane in enumerate(g.lanes):
+        for c in lane.mine:
+            if c.revealed and c.d.has_ongoing:
+                out.append((sli, c, _repeat(g, sli)))
+    return out
+
+
+def card_power_raw(g, li, inst, srcs=None):
     """A card's power from itself, Ongoing cards and its location (no location-wide bonuses)."""
     p = inst.d.power + inst.buff
     ld = g.lanes[li].ld
     if ld.card_bonus:
         p += ld.card_bonus(g, li, inst)
-    for sli, lane in enumerate(g.lanes):
-        for src in lane.mine:
-            if src.revealed and src.d.ongoing_card:
-                p += _repeat(g, sli) * src.d.ongoing_card(g, sli, src, li, inst)
+    for sli, src, rep in (_sources(g) if srcs is None else srcs):
+        if src.d.ongoing_card:
+            p += rep * src.d.ongoing_card(g, sli, src, li, inst)
     return p
 
 
-def _my_sum_and_mult(g, li, with_offset=True):
+def _my_sum_and_mult(g, li, with_offset=True, srcs=None):
+    if srcs is None:
+        srcs = _sources(g)
     lane = g.lanes[li]
     total = lane.my_offset if with_offset else 0
     for c in lane.mine:
         if c.revealed:
-            total += card_power_raw(g, li, c)
+            total += card_power_raw(g, li, c, srcs)
     if lane.ld.lane_bonus:
         total += lane.ld.lane_bonus(g, li)
     mult = 1
-    for sli, l2 in enumerate(g.lanes):
-        for src in l2.mine:
-            if not src.revealed:
-                continue
-            d = src.d
-            if d.ongoing_lane:
-                total += _repeat(g, sli) * d.ongoing_lane(g, sli, src, li)
-            if d.lane_mult:
-                mult *= d.lane_mult(g, sli, src, li) ** _repeat(g, sli)
+    for sli, src, rep in srcs:
+        d = src.d
+        if d.ongoing_lane:
+            total += rep * d.ongoing_lane(g, sli, src, li)
+        if d.lane_mult:
+            mult *= d.lane_mult(g, sli, src, li) ** rep
     return total, mult
 
 
-def opp_effects(g, li):
+def opp_effects(g, li, srcs=None):
     """Change to the opponent's total at a location caused by your Ongoing cards."""
     total = 0
-    for sli, l2 in enumerate(g.lanes):
-        for src in l2.mine:
-            if src.revealed and src.d.ongoing_opp:
-                total += _repeat(g, sli) * src.d.ongoing_opp(g, sli, src, li)
+    for sli, src, rep in (_sources(g) if srcs is None else srcs):
+        if src.d.ongoing_opp:
+            total += rep * src.d.ongoing_opp(g, sli, src, li)
     return total
 
 
 def raw_powers(g, li):
     """(yours, theirs) at one location before location-wide bonuses (Baxter Building etc.)."""
+    cache = getattr(g, "_raw", None)
+    if cache is not None:
+        return cache[li]
     s, mult = _my_sum_and_mult(g, li)
     return s * mult, sum(g.lanes[li].opp_cards) + g.lanes[li].opp_offset + opp_effects(g, li)
 
@@ -170,12 +181,25 @@ def _global(g):
 
 
 def powers(g):
-    gm, go = _global(g)
-    mine, theirs = [], []
+    srcs = _sources(g)
+    sums, mults, theirs = [], [], []
     for li in range(3):
-        s, mult = _my_sum_and_mult(g, li)
-        mine.append((s + gm[li]) * mult)
-        theirs.append(sum(g.lanes[li].opp_cards) + g.lanes[li].opp_offset + opp_effects(g, li) + go[li])
+        s, mult = _my_sum_and_mult(g, li, srcs=srcs)
+        sums.append(s)
+        mults.append(mult)
+        lane = g.lanes[li]
+        theirs.append(sum(lane.opp_cards) + lane.opp_offset + (opp_effects(g, li, srcs) if srcs else 0))
+    if any(lane.ld.global_bonus for lane in g.lanes):
+        # location-wide bonuses look at the raw totals; hand them over instead of recomputing
+        g._raw = [(sums[i] * mults[i], theirs[i]) for i in range(3)]
+        try:
+            gm, go = _global(g)
+        finally:
+            g._raw = None
+        mine = [(sums[i] + gm[i]) * mults[i] for i in range(3)]
+        theirs = [theirs[i] + go[i] for i in range(3)]
+    else:
+        mine = [sums[i] * mults[i] for i in range(3)]
     return mine, theirs
 
 
@@ -670,6 +694,8 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
             seen.add(base_name(nm))
             notes.append(f"{base_name(nm)}'s ability isn't modelled ({d.text}); treated as no ability.")
 
+    if g.turn <= 2:
+        deep = min(deep, 200)  # early on, plays are close and a lot can still happen
     plays = legal_plays(g)
     if len(plays) > prefilter:
         spread = 2.5 + 0.5 * remaining_opp_energy(g)
@@ -686,13 +712,29 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
         _run(g, o, model, 0, quick)
     options.sort(key=lambda o: -o.score)
 
+    # The best few get more games, in rounds; a play that's clearly behind the
+    # leader stops early, so obvious decisions finish fast.
     finalists = options[:keep]
-    for o in finalists:
+    dropped = []
+    done = quick
+    while done < deep and len(finalists) > 1:
         if time_limit and time.time() - t0 > time_limit:
             break
-        _run(g, o, model, quick, deep)
+        step = min(100, deep - done)
+        for o in finalists:
+            _run(g, o, model, done, done + step)
+        done += step
+        finalists.sort(key=lambda o: -o.score)
+        lead = finalists[0]
+        se = math.sqrt(max(lead.score * (1 - lead.score), 0.04) / lead.n)
+        keep_now = [lead] + [o for o in finalists[1:] if lead.score - o.score <= 3.5 * se]
+        dropped += [o for o in finalists if o not in keep_now]
+        finalists = keep_now
+    if len(finalists) == 1 and finalists[0].n < min(deep, 200):
+        _run(g, finalists[0], model, finalists[0].n, min(deep, 200))
     finalists.sort(key=lambda o: (-o.score, -o.n))
-    ranked = finalists + options[keep:]
+    dropped.sort(key=lambda o: -o.score)
+    ranked = finalists + dropped + options[keep:]
     best = ranked[0]
     cubes, why = cube_advice(g, best)
     return Advice(best, ranked, cubes, why, notes, time.time() - t0)

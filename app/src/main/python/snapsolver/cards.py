@@ -12,7 +12,7 @@ up automatically; a change to what a card *does* needs an edit here.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 
@@ -39,10 +39,10 @@ class CardDef:
     can_play: Optional[Callable] = None
     verified: bool = False
     modelled: bool = True   # False: the text wasn't understood, so it's treated as no ability
+    has_ongoing: bool = field(init=False, default=False)
 
-    @property
-    def has_ongoing(self) -> bool:
-        return any((self.ongoing_card, self.ongoing_lane, self.ongoing_opp, self.lane_mult))
+    def __post_init__(self):
+        self.has_ongoing = any((self.ongoing_card, self.ongoing_lane, self.ongoing_opp, self.lane_mult))
 
 
 CARDS: dict[str, CardDef] = {}

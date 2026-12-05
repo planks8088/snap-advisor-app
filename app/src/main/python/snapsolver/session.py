@@ -92,8 +92,9 @@ def _key(board):
 
 
 class Session:
-    def __init__(self, deck, model, calibration=None):
+    def __init__(self, deck, model, calibration=None, time_limit=None):
         self.deck = deck
+        self.time_limit = time_limit
         self.base_model = model
         self.calibration = calibration
         self.model = calibration.adjust(model) if calibration else model
@@ -118,8 +119,12 @@ class Session:
             # The end screen was missed: this is a new match.
             self.played_turn, self.prev_turn_cards, self.advised_turn = {}, None, None
             self.turn = None
-        if self.turn is not None and raw != self.raw_turn:
-            turn = self.turn + 1
+        clear = (raw is not None and board.turn_conf >= 0.6 and 1 <= raw <= 7
+                 and (self.turn is None or raw >= self.turn))
+        if clear:
+            turn = raw  # read clearly: believe it (also catches turns the app missed)
+        elif self.turn is not None and raw != self.raw_turn:
+            turn = min(7, self.turn + 1)
         elif self.turn is not None:
             turn = self.turn
         elif empty:
@@ -138,8 +143,11 @@ class Session:
                 board.problems.append(f"energy read as {e}; used {turn}")
             board.energy = turn
 
-    def feed(self, board):
-        """Returns ("game_over" | "waiting" | "advice", advice or None)."""
+    def feed(self, board, assume_stable=False):
+        """Returns ("game_over" | "waiting" | "advice", advice or None).
+
+        assume_stable: the caller already knows the screen has stopped changing
+        (the app compares frames), so one reading is enough."""
         if board.phase == "game_over":
             was_playing = self.advised_turn is not None
             if was_playing and self.calibration is not None:
@@ -154,7 +162,7 @@ class Session:
             return "waiting", None
 
         key = _key(board)
-        stable = key == self.last_key
+        stable = assume_stable or key == self.last_key
         self.last_key = key
         if not stable:
             return "waiting", None
@@ -178,6 +186,6 @@ class Session:
         self.advised_turn = board.turn
         notes = list(board.problems)
         g = game_from_state(board.to_state(self.deck), notes=notes)
-        adv = advise(g, model=self.model, notes=notes)
+        adv = advise(g, model=self.model, notes=notes, time_limit=self.time_limit)
         self.predictions.append((board.turn, adv.best.score))
         return "advice", adv

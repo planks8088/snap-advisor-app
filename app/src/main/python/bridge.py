@@ -27,13 +27,14 @@ def start(files_dir, deck_json):
     _state.update(
         deck=deck,
         stats={n: (get_card(n).cost, get_card(n).power) for n in list(CARDS) + deck},
-        session=Session(deck, model, Calibration(os.path.join(files_dir, "calibration.json"))),
+        session=Session(deck, model, Calibration(os.path.join(files_dir, "calibration.json")),
+                        time_limit=2.0),
         last=None,
     )
     return "\n".join(status)
 
 
-def analyze(jpeg_path, names_json):
+def analyze(jpeg_path, names_json, stable=False):
     try:
         from PIL import Image
         from snapsolver.vision import read_board
@@ -43,7 +44,7 @@ def analyze(jpeg_path, names_json):
         names = json.loads(names_json) if names_json else None
         board = read_board(img, deck_stats=_state["stats"], deck_list=_state["deck"],
                            location_names=names)
-        state, adv = _state["session"].feed(board)
+        state, adv = _state["session"].feed(board, assume_stable=bool(stable))
         out = {"state": state, "turn": board.turn, "phase": board.phase}
         if state == "advice":
             out["short"] = adv.short() + f"\n(turn {board.turn}, {board.energy} energy)"

@@ -161,16 +161,28 @@ class CaptureService : Service() {
         }
 
         val frameFile = File(cacheDir, "frame.jpg")
+        var previous: IntArray? = null   // thumbnail of the last frame
+        var analysed: IntArray? = null   // thumbnail of the last frame that was read
         while (running) {
             try {
-                Thread.sleep(900)
+                Thread.sleep(400)
                 // The open details panel covers the board, so frames now would be misread.
                 if (overlay?.expanded == true) continue
                 val frame = grab(w, h) ?: continue
+                // Only read a frame once the screen has stopped changing (same as the
+                // previous frame), and only once per settled screen.
+                val thumb = thumbnail(frame)
+                val settled = previous != null && similar(thumb, previous)
+                previous = thumb
+                if (!settled || (analysed != null && similar(thumb, analysed))) {
+                    frame.recycle()
+                    continue
+                }
+                analysed = thumb
                 FileOutputStream(frameFile).use { frame.compress(Bitmap.CompressFormat.JPEG, 92, it) }
                 val names = readLocationNames(frame)
                 frame.recycle()
-                val out = JSONObject(bridge.callAttr("analyze", frameFile.absolutePath, names).toString())
+                val out = JSONObject(bridge.callAttr("analyze", frameFile.absolutePath, names, true).toString())
                 when (out.optString("state")) {
                     "advice" -> {
                         overlay?.setAdvice(out.optString("short"), out.optString("long"))
@@ -261,6 +273,26 @@ class CaptureService : Service() {
             names.put(text)
         }
         return names.toString()
+    }
+
+    /** A tiny greyscale copy of the frame, for spotting whether anything changed. */
+    private fun thumbnail(frame: Bitmap): IntArray {
+        val small = Bitmap.createScaledBitmap(frame, 36, 78, true)
+        val px = IntArray(36 * 78)
+        small.getPixels(px, 0, 36, 0, 0, 36, 78)
+        small.recycle()
+        for (i in px.indices) {
+            val p = px[i]
+            px[i] = ((p shr 16 and 0xFF) * 3 + (p shr 8 and 0xFF) * 6 + (p and 0xFF)) / 10
+        }
+        return px
+    }
+
+    /** Same screen, allowing for the game's small background animations. */
+    private fun similar(a: IntArray, b: IntArray): Boolean {
+        var total = 0L
+        for (i in a.indices) total += kotlin.math.abs(a[i] - b[i])
+        return total.toDouble() / a.size < 3.0
     }
 
     private fun fingerprint(b: Bitmap): Int {

@@ -53,26 +53,48 @@ def digit_mask(crop: np.ndarray, floor: int = 150) -> np.ndarray:
 
 
 def _components(mask: np.ndarray):
-    """4-connected components without scipy: returns list of (ys, xs)."""
+    """4-connected components, returned as a list of (ys, xs) arrays.
+
+    Works on horizontal runs of pixels rather than single pixels (pure Python,
+    no scipy), which is many times faster on these small masks."""
     h, w = mask.shape
-    seen = np.zeros_like(mask, dtype=bool)
-    comps = []
-    ys, xs = np.nonzero(mask)
-    for y0, x0 in zip(ys, xs):
-        if seen[y0, x0]:
+    runs = []          # (y, x0, x1)
+    rows = []          # run indexes per row
+    for y in range(h):
+        edges = np.flatnonzero(np.diff(np.concatenate(([0], mask[y].astype(np.int8), [0]))))
+        idx = []
+        for a, b in zip(edges[0::2], edges[1::2]):
+            idx.append(len(runs))
+            runs.append((y, int(a), int(b)))
+        rows.append(idx)
+    parent = list(range(len(runs)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for y in range(1, h):
+        above = rows[y - 1]
+        if not above:
             continue
-        stack = [(y0, x0)]
-        seen[y0, x0] = True
-        py, px = [], []
-        while stack:
-            y, x = stack.pop()
-            py.append(y)
-            px.append(x)
-            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
-                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
-                    seen[ny, nx] = True
-                    stack.append((ny, nx))
-        comps.append((np.array(py), np.array(px)))
+        for i in rows[y]:
+            _, a, b = runs[i]
+            for j in above:
+                _, pa, pb = runs[j]
+                if a < pb and pa < b:  # the two runs touch vertically
+                    ri, rj = find(i), find(j)
+                    if ri != rj:
+                        parent[ri] = rj
+    groups = {}
+    for i in range(len(runs)):
+        groups.setdefault(find(i), []).append(runs[i])
+    comps = []
+    for rs in groups.values():
+        ys = np.concatenate([np.full(b - a, y) for y, a, b in rs])
+        xs = np.concatenate([np.arange(a, b) for y, a, b in rs])
+        comps.append((ys, xs))
     return comps
 
 
