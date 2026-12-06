@@ -595,6 +595,9 @@ class Session:
             m = re.match(r"(?:Left|Middle|Right) location '(.+?)' (?:\(|isn't)", n)
             if m and ("isn't modelled" in n or "isn't one I know" in n):
                 out.append(f"{m.group(1)} not modelled")
+            m = re.match(r"(Your|Their) total at (Left|Middle|Right) on screen is far from", n)
+            if m:
+                out.append(f"{m.group(2)} total misread? ({m.group(1).lower()} side)")
             m = re.match(r"(.+?)'s ability isn't modelled", n)
             if m:
                 out.append(f"{m.group(1)} not modelled")

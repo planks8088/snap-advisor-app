@@ -1618,13 +1618,27 @@ def game_from_state(s: dict, notes=None) -> Game:
     # Line the model up with what the screen shows. Anything it can't explain
     # (opponent effects, unknown locations) becomes a fixed offset. A few
     # passes because location-wide bonuses depend on the totals.
+    # A total 50 or more below what the cards and the location add up to is a misread
+    # (a digit lost: Mojoworld's "112" read as "11" would otherwise cancel its +100), not
+    # an unknown effect: the cards stand. (A total far above them is believed: an effect
+    # the model doesn't know can add a lot.)
     shown_mine = s.get("my_power")
+    ignored = set()
     for _ in range(3):
         mine, theirs = powers(g)
         for i, lane in enumerate(g.lanes):
             if opp_power[i] is not None:
-                lane.opp_offset += opp_power[i] - theirs[i]
+                if opp_power[i] <= theirs[i] - 50:
+                    ignored.add(("their", i))
+                else:
+                    lane.opp_offset += opp_power[i] - theirs[i]
             if shown_mine is not None and shown_mine[i] is not None:
+                if shown_mine[i] <= mine[i] - 50:
+                    ignored.add(("your", i))
+                    continue
                 _, mult = _my_sum_and_mult(g, i)
                 lane.my_offset += round((shown_mine[i] - mine[i]) / (mult or 1))
+    for who, i in sorted(ignored):
+        notes.append(f"{who.capitalize()} total at {LANE_NAMES[i]} on screen is far from what the cards "
+                     "and the location add up to; went by the cards.")
     return g

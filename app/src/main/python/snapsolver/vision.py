@@ -162,6 +162,8 @@ BADGES = {
     "cost": dict(hw=30, top=34, bottom=40, digits=1, floor=140, min_h=0.38, max_h=0.66),
     "power": dict(hw=34, top=36, bottom=40, digits=2, floor=140, min_h=0.36, max_h=0.66),
     "energy": dict(hw=50, top=50, bottom=50, digits=2, floor=170, min_h=0.4, max_h=0.9),
+    # a location total of 100 or more (Mojoworld's +100) is wider than the badge
+    "lane_wide": dict(hw=62, top=34, bottom=34, digits=3, floor=150, min_h=0.5, max_h=0.85),
 }
 
 
@@ -996,6 +998,10 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
         if not guessed and (sim < 0.8 or name_similarity(text, c["name"]) >= 0.6):
             continue   # the art said otherwise and the name isn't clear enough to overrule it
         d = get_card(nm)
+        if c["cost"] is not None and c["power"] is not None and c["cost"] != d.cost and c["power"] != d.power:
+            # Neither number fits that name: it's a neighbour's name read in between the two
+            # cards ("GAMORA" over The Thing), not this card's.
+            continue
         c["name"] = nm
         c["maybe"] = None
         if c["cost"] is None or abs(c["cost"] - d.cost) > 2:
@@ -1069,7 +1075,9 @@ def _name_board_cards(b, board_text, opp_pos, deck_list):
                               if not (p.startswith("didn't recognise one of your cards") and f"location {i + 1}" in p)]
         else:
             nm, sim = card_by_name(text, None, b.opp_cards[i][k], None)
-            if nm and sim >= 0.6:
+            # A loose match ("Seinte" read as Selene) only counts if that card's own Power
+            # is close to what's on screen; a close match always counts.
+            if nm and (sim >= 0.75 or (sim >= 0.6 and _power_fits(nm, b.opp_cards[i][k]))):
                 b.opp_named[i][k] = nm
 
 
@@ -1096,6 +1104,15 @@ def _merged_names(t, tx, ty, a, b_, b, deck_list):
     if best is None or best[0] < 1.2:
         return None
     return [(left, best[1]), (right, best[2])]
+
+
+def _power_fits(name, power):
+    from .cards import get_card
+    try:
+        base = get_card(name).power
+    except Exception:
+        return False
+    return power is None or base is None or abs(power - base) <= 2
 
 
 def _unlikely_power(b, side, i, k, p):
@@ -1377,6 +1394,15 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
     for i in range(3):
         b.opp_power[i], _ = read_badge(scr, "lane", *LANE_OPP[i])
         b.my_power[i], _ = read_badge(scr, "lane", *LANE_ME[i])
+        # A total of 100+ doesn't fit the usual crop ("112" read as "11"): look wider, and
+        # take it only if it's really three digits (a wider look can pick up the frame).
+        for side, pos in (("opp", LANE_OPP[i]), ("me", LANE_ME[i])):
+            v, c = read_badge(scr, "lane_wide", *pos)
+            if v is not None and v >= 100 and c >= 0.6:
+                if side == "opp":
+                    b.opp_power[i] = v
+                else:
+                    b.my_power[i] = v
         if b.opp_power[i] is None or b.my_power[i] is None:
             b.problems.append(f"couldn't read power at location {i + 1}")
 
@@ -1438,9 +1464,36 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
 
     if board_text:
         _name_board_cards(b, board_text, opp_pos, deck_list)
+    # Mojoworld: whoever has more cards there gets +100. Take it off that total while the
+    # cards are checked against it, and put it back after. A total under 100 there lost
+    # a digit ("112" read as "11"): it's left unread rather than trusted.
+    mojo = []
+    for i in range(min(3, len(b.locations))):
+        if b.locations[i] != "Mojoworld":
+            continue
+        mine, theirs = len(b.my_cards[i]), len(b.opp_cards[i])
+        if mine == theirs:
+            continue
+        side = "me" if mine > theirs else "opp"
+        t = b.my_power[i] if side == "me" else b.opp_power[i]
+        if t is None:
+            continue
+        new = t - 100 if t >= 100 else None
+        if new is None:
+            b.problems.append(f"couldn't read power at location {i + 1}")
+        if side == "me":
+            b.my_power[i] = new
+        else:
+            b.opp_power[i] = new
+        mojo.append((i, side))
     _fix_lane_totals(b)
     _check_card_powers(b, deck_stats)
     _reconcile_lanes(b)
+    for i, side in mojo:
+        if side == "me" and b.my_power[i] is not None:
+            b.my_power[i] += 100
+        elif side == "opp" and b.opp_power[i] is not None:
+            b.opp_power[i] += 100
     b.hand, probs = read_hand(scr, allowed_cards, deck_stats, deck_list, learn, hand_text=hand_text,
                               locations=b.locations, ocr=ocr)
     b.problems += probs
