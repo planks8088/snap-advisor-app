@@ -120,6 +120,10 @@ def _creatable(deck, locations):
     return {n for n in CARDS if len(n) > 3 and n.lower() in blob}
 
 
+# Locations that turn a card played there into another card
+TRANSFORM_ON_PLAY = {"Tarnax IV"}
+
+
 def _lasting(name):
     """Does this card's ability still matter once it's on the board (Ongoing, end of
     turn, Activate, moving...)? Unknown cards: assume not (only their Power is known)."""
@@ -541,8 +545,11 @@ class Session:
             # then whatever is left over.
             for strict in (True, False):
                 for i, k, c in list(todo):
+                    # Tarnax IV turns a card played there into another of the same Cost: a
+                    # new card there isn't the one that left your hand.
+                    transformed = i < len(board.locations) and board.locations[i] in TRANSFORM_ON_PLAY
                     moved = [n for n, p in gone if p == c["power"]]
-                    played = sorted(set(left.elements()))
+                    played = [] if transformed else sorted(set(left.elements()))
                     exact = [n for n in played if get_card(n).power == c["power"]]
                     pick = None
                     if len(set(moved)) == 1:
@@ -564,7 +571,12 @@ class Session:
                         settled.add((i, k))
                     elif not strict:
                         cands = moved + played + [n for n, _ in gone]
-                        if all(not _lasting(n) for n in cands):
+                        if transformed and not moved:
+                            # a random card: what's on screen (its Power) is all that's known
+                            todo.remove((i, k, c))
+                            resolved[i] += 1
+                            settled.add((i, k))
+                        elif all(not _lasting(n) for n in cands):
                             # made by an effect (no candidates), or every candidate is just Power
                             todo.remove((i, k, c))
                             resolved[i] += 1
@@ -585,6 +597,17 @@ class Session:
                             for k, c in enumerate(lane)] for i, lane in enumerate(board.my_cards)]
 
     def _doubts(self, board, not_in_deck, adv):
+        out = self._doubts_list(board, not_in_deck, adv)
+        # Retreating can't be undone: when the reading needed correcting anywhere on the
+        # board, say so, so the totals get a look before following it.
+        if getattr(adv, "cubes", "") == "RETREAT" and not out:
+            fixed = [p for p in board.problems if any(w in p for w in (
+                "didn't add up", "was read as", "first digit was cut off", "is hidden", "couldn't read power"))]
+            if fixed:
+                out.append("check the totals before retreating")
+        return out
+
+    def _doubts_list(self, board, not_in_deck, adv):
         """Anything that could make this advice wrong, in a few words; empty when the
         reading is clear, adds up and every card and location in play is modelled."""
         from .vision import doubts_from

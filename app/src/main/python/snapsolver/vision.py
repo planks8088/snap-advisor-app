@@ -351,6 +351,27 @@ def learn_art(name: str, full_crop: Image.Image):
     _art = None
 
 
+def forget_art(name: str, left_crop: Image.Image, part="left"):
+    """Drop learned pictures of `name` that look like this one: it was learned under the
+    wrong name (a neighbour's name read in between two cards). Only the pictures learned
+    during play are touched, never the ones the app came with."""
+    global _art
+    if not os.path.exists(USER_ART_FILE):
+        return 0
+    d = np.load(USER_ART_FILE, allow_pickle=False)
+    names = [str(n) for n in d["names"]]
+    lib = d["left" if part == "left" else "full"].astype(np.float32)
+    dist = np.abs(_z(lib) - _z(art_thumb(left_crop))).mean(axis=(1, 2, 3))
+    keep = [k for k, n in enumerate(names) if not (n == name and dist[k] <= 0.6)]
+    if len(keep) == len(names):
+        return 0
+    np.savez_compressed(USER_ART_FILE, full=d["full"][keep], left=d["left"][keep],
+                        names=np.array([names[k] for k in keep]))
+    _art = None
+    _zlib.clear()
+    return len(names) - len(keep)
+
+
 def art_thumb(img: Image.Image) -> np.ndarray:
     return np.asarray(img.convert("RGB").resize(ART_SIZE, Image.BOX)).astype(np.float32)
 
@@ -907,6 +928,19 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
                 # The cost is clear and far from that card's: the art match is wrong
                 # (it would make a cheap card look unplayable). Name it another way.
                 nm, base = None, None
+            elif (base and cost is not None and power is not None and cc >= 0.75 and pc >= 0.75
+                  and cost != base[0] and power != base[1]
+                  and any(tuple(deck_stats.get(n) or get_card_stats(n) or (None, None)) == (cost, power)
+                          for n in (deck_list or []) if n != nm)):
+                # Both numbers are clear and neither is that card's, and a card in your deck
+                # has exactly these: the picture was learned under the wrong name. Forget
+                # it and name the card from its numbers.
+                try:
+                    w, h = art.size
+                    forget_art(nm, art.crop((0, 0, int(w * HAND_CARD_ART_W / (HAND_COST_TO_POWER - 10)), h)))
+                except Exception:
+                    pass
+                nm, base = None, None
         if nm is not None and d <= HAND_MATCH_MAX:
             if base:
                 # A misread cost would make the advice suggest cards you can't afford, so
@@ -937,6 +971,13 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
     learnable = set()
     for x, cost, power in layout:
         cands = [n for n in (deck_list or []) if n not in taken and fits(n, cost, power)]
+        if not cands and cost is not None and power is not None:
+            # A two-digit Power with its second digit hidden ("14" read as "1"): a deck
+            # card of that cost whose Power starts with the digit read.
+            cut = [n for n in (deck_list or []) if n not in taken and get_card(n).cost == cost
+                   and _cut_off(power, (deck_stats.get(n) or get_card_stats(n))[1])]
+            if cut:
+                cands, power = cut, (deck_stats.get(cut[0]) or get_card_stats(cut[0]))[1]
         if not cands:
             # Cards that locations and abilities create (Rocks from Subterranea, etc.)
             # (only tokens something in play makes: Pizza Place's slices, a deck card's token)
@@ -1176,6 +1217,19 @@ def _fix_lane_totals(b):
                 else:
                     b.opp_power[i] = known
                 b.problems.append(f"location {i + 1}'s total {known} was read as {total}; used its cards' sum")
+                continue
+            # A one-digit total well under the cards lost its first digit too, with a small
+            # bonus on top ("29" read as "9" for cards adding up to 26 with Mister Fantastic
+            # next door): the smallest "_9" that fits the cards plus a bonus of up to 10.
+            if 0 <= total < 10 and known >= 10 and known > total:
+                fits = [total + 10 * d for d in range(1, 10) if 0 <= total + 10 * d - known <= 10]
+                if fits:
+                    if side == "me":
+                        b.my_power[i] = fits[0]
+                    else:
+                        b.opp_power[i] = fits[0]
+                    b.problems.append(f"location {i + 1}'s total {fits[0]} was read as {total}; "
+                                      "its first digit was cut off")
 
 
 def _lookalike(read, real):
@@ -1322,7 +1376,14 @@ def _check_card_powers(b, deck_stats):
         # after the location's shared change (Negative Zone's -3 shows on every card).
         shift = (total - sum(base(c) for c in cards)) / len(cards)
         worst = min(cards, key=lambda c: abs(total - (known - c["power"]) - (base(c) + shift)))
-        worst["power"] = total - (known - worst["power"])
+        fixed = total - (known - worst["power"])
+        if fixed < 0 and base(worst) + shift >= 0:
+            # Making them add up would take a card below zero where nothing makes Power
+            # negative: it's the total that's wrong. Say so rather than invent a card.
+            b.my_power[i] = None
+            b.problems.append(f"couldn't read power at location {i + 1}")
+            continue
+        worst["power"] = fixed
         b.problems.append(f"a card's Power at location {i + 1} didn't add up; worked it out from the total")
 
 
