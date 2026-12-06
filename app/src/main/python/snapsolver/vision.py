@@ -406,6 +406,16 @@ def identify(img: Image.Image, part="full", allowed=None):
     return best_name, best_d
 
 
+def _face_down_card(scr, sx, sy):
+    """A card back (bright blue-violet, the SNAP logo) in an opponent's card spot. Over
+    every saved frame, card backs fill half of the art box with this colour and anything
+    else at most a fifth."""
+    x0, y0, x1, y1 = board_art_box(sx, sy)
+    a = np.asarray(scr.crop_img(x0, y0, x1, y1).convert("RGB")).astype(np.int16)
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    return ((b > 170) & (b - g > 70) & (b - r > 10)).mean() >= 0.4
+
+
 def board_art_box(bx, by):
     return (bx - 112, by + 18, bx - 12, by + 125)
 
@@ -531,6 +541,8 @@ class Board:
     locations: list = field(default_factory=lambda: [None, None, None])
     location_text: list = field(default_factory=lambda: ["", "", ""])
     unrevealed: list = field(default_factory=lambda: [False, False, False])   # "Will be revealed..."
+    opp_face_down: list = field(default_factory=lambda: [0, 0, 0])   # their cards shown as card backs
+    opp_sure: list = field(default_factory=lambda: [[], [], []])     # their names: art or clearly read
     my_power: list = field(default_factory=lambda: [None, None, None])
     opp_power: list = field(default_factory=lambda: [None, None, None])
     my_cards: list = field(default_factory=lambda: [[], [], []])
@@ -553,6 +565,7 @@ class Board:
             "opp_count": [len(l) for l in self.opp_cards],
             "opp_cards": [[c for c in lane] for lane in self.opp_cards],
             "opp_named": [list(lane) for lane in self.opp_named],
+            "opp_face_down": list(self.opp_face_down),
             "hand": [h["name"] for h in self.hand],
             "hand_stats": {h["name"]: (h["cost"], h["power"]) for h in self.hand},
             "deck_list": deck_list,
@@ -565,7 +578,9 @@ class Board:
             mine = ", ".join(f"{c['name']} {c['power']}" for c in self.my_cards[i]) or "-"
             named = self.opp_named[i] if i < len(self.opp_named) else []
             theirs = ", ".join(f"{(named[k] if k < len(named) and named[k] else '?')} {p}"
-                               for k, p in enumerate(self.opp_cards[i])) or "-"
+                               for k, p in enumerate(self.opp_cards[i]))
+            down = self.opp_face_down[i] if i < len(self.opp_face_down) else 0
+            theirs = ", ".join(x for x in (theirs, f"{down} face-down" if down else "") if x) or "-"
             lanes.append(f"{nm} {loc}: you {self.my_power[i]} ({mine}) vs {self.opp_power[i]} ({theirs})")
         hand = ", ".join(f"{h['name']} {h['cost']}/{h['power']}" for h in self.hand) or "-"
         lines = [f"Phase {self.phase} · turn {self.turn} · energy {self.energy}", *lanes, f"Hand: {hand}"]
@@ -678,7 +693,15 @@ def _name_index():
     if _NAMES is None:
         from . import carddb
         names = set(carddb.card_names(released_only=False)) | set(TOKENS)
-        _NAMES = [(n, _norm(n)) for n in sorted(names) if len(_norm(n)) >= 3]
+
+        def other_mode(n):
+            # Cards of another game mode ("Gambit Horseman of Death", "... Doomsday"): their
+            # text has Objectives or Frontline/Backline. They never show up in a match, and
+            # their long names soak up misread ones ("GAMBIT&SHANG-CHI").
+            rec = carddb.card(n) or {}
+            text = rec.get("ability") or ""
+            return "Objective:" in text or "Frontline |" in text
+        _NAMES = [(n, _norm(n)) for n in sorted(names) if len(_norm(n)) >= 3 and not other_mode(n)]
     return _NAMES
 
 
@@ -793,13 +816,14 @@ def hand_layout(n):
     return out
 
 
-def _number_tint(scr, x, y, sc):
-    """Green (buffed) or red (reduced) digits on a hand card's Power badge, else None."""
+def _number_tint(scr, x, y, sc, kind="power"):
+    """Green (buffed) or red (reduced) digits on a hand card's Power badge, else None.
+    On the Cost badge, green digits mean the cost was lowered (Stark Island, etc.)."""
     from .digits import digit_mask
-    crop = badge_crop(scr, "power", int(round(x)), int(round(y)), sc)
+    crop = badge_crop(scr, kind, int(round(x)), int(round(y)), sc)
     h, w = crop.shape[:2]
     crop = crop[int(h * 0.2):int(h * 0.8), int(w * 0.25):int(w * 0.75)]   # where the digits are
-    m = digit_mask(crop, BADGES["power"]["floor"])
+    m = digit_mask(crop, BADGES[kind]["floor"])
     if m.sum() < 20:
         return None
     c = crop.astype(np.int16)
@@ -912,6 +936,7 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
     _, _, names = _art_lib()
     cards = []
     unknown = []   # (x, cost, power) of cards the art didn't recognise
+    lowered_x = set()   # cards whose cost is shown in green (lowered)
     boxes = {}
     for (cx, cy, px, py, sc), ((cost, cc), (power, pc)) in zip(slots, reads):
         x = int(round(cx))
@@ -924,9 +949,17 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
             w, h = art.size
             nm, d = identify(art.crop((0, 0, int(w * HAND_CARD_ART_W / (HAND_COST_TO_POWER - 10)), h)),
                              part="left", allowed=allowed)
+        # A cost shown in green has been lowered (Stark Island, etc.): the digit is read less
+        # surely on green, so it's believed below the card's own cost when it's that colour.
+        lowered = (cost is not None and cc >= 0.5
+                   and _number_tint(scr, cx, cy, sc, "cost") == "green")
+        if lowered:
+            lowered_x.add(x)
         if nm is not None and d <= HAND_MATCH_MAX:
             base = deck_stats.get(nm) or (get_card_stats(nm))
-            if base and cost is not None and cc >= 0.8 and abs(cost - base[0]) > 2:
+            if base and lowered and cost < base[0]:
+                pass   # (a lowered cost isn't a sign the art match is wrong)
+            elif base and cost is not None and cc >= 0.8 and abs(cost - base[0]) > 2:
                 # The cost is clear and far from that card's: the art match is wrong
                 # (it would make a cheap card look unplayable). Name it another way.
                 nm, base = None, None
@@ -947,7 +980,8 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
             if base:
                 # A misread cost would make the advice suggest cards you can't afford, so
                 # only believe a number that differs from the card's own when it's read clearly.
-                if cost is None or (cost != base[0] and (cc < 0.8 or abs(cost - base[0]) > 2)):
+                if cost is None or (cost != base[0] and (cc < 0.8 or abs(cost - base[0]) > 2)
+                                    and not (lowered and cost < base[0])):
                     cost = base[0]
                 tint = _number_tint(scr, px, py, sc) if power is not None else None
                 shown_changed = (tint == "green" and power > base[1]) or (tint == "red" and power < base[1])
@@ -957,16 +991,17 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
             cards.append({"name": nm, "cost": cost, "power": power, "match": round(d, 2), "x": x,
                           "read_power": read_power})
         else:
-            unknown.append((x, cost if cc >= 0.6 else None, power if pc >= 0.6 else None))
+            unknown.append((x, cost if cc >= 0.6 or lowered else None, power if pc >= 0.6 else None))
     layout = unknown
 
     from .cards import get_card
     taken = {c["name"] for c in cards}
     hand_tokens = _hand_tokens(deck_list, locations)
 
-    def fits(n, cost, power):
+    def fits(n, cost, power, lowered=False):
         d = get_card(n)
-        return (cost is None or d.cost == cost) and (power is None or d.power == power)
+        return ((cost is None or d.cost == cost or (lowered and d.cost > cost))
+                and (power is None or d.power == power))
 
     # Cards the art didn't recognise: named from cost and power against your deck.
     # How sure each guess is decides whether the name on the card can overrule it.
@@ -974,11 +1009,13 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
     learnable = set()
     for x, cost, power in layout:
         read_power, cut_guess = power, False
-        cands = [n for n in (deck_list or []) if n not in taken and fits(n, cost, power)]
+        low = x in lowered_x
+        cands = [n for n in (deck_list or []) if n not in taken and fits(n, cost, power, low)]
         if not cands and cost is not None and power is not None:
             # A two-digit Power with its second digit hidden ("14" read as "1"): a deck
             # card of that cost whose Power starts with the digit read.
-            cut = [n for n in (deck_list or []) if n not in taken and get_card(n).cost == cost
+            cut = [n for n in (deck_list or []) if n not in taken
+                   and (get_card(n).cost == cost or (low and get_card(n).cost > cost))
                    and _cut_off(power, (deck_stats.get(n) or get_card_stats(n))[1])]
             if cut:
                 cands, power = cut, (deck_stats.get(cut[0]) or get_card_stats(cut[0]))[1]
@@ -1089,7 +1126,9 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
                 if is_created(nm) and nm not in hand_tokens:
                     continue   # (Monster is 6/10 too: a token only something in play makes)
                 d = get_card(nm)
-                if d.cost != c["cost"] or not (rp is None or d.power == rp or _cut_off(rp, d.power)):
+                if not (d.cost == c["cost"] or (c["x"] in lowered_x and d.cost > c["cost"])):
+                    continue
+                if not (rp is None or d.power == rp or _cut_off(rp, d.power)):
                     continue
                 if best is None or sim > best[1]:
                     best = (nm, sim)
@@ -1107,6 +1146,7 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
             notes[c["x"]] = (f"a {c['cost']}/{c.get('read_power')} card in hand was named "
                              f"{c['name']} from your deck (its Power looked cut off)")
         c["note"] = notes.get(c["x"])
+        c["lowered"] = c["x"] in lowered_x
     for c in cards:
         if c.get("match") is not None and c["match"] <= 0.45 and not notes.get(c["x"]):
             c["sure"] = True   # its picture matched one already learned, closely
@@ -1170,10 +1210,14 @@ def _name_board_cards(b, board_text, opp_pos, deck_list):
                               if not (p.startswith("didn't recognise one of your cards") and f"location {i + 1}" in p)]
         else:
             nm, sim = card_by_name(text, None, b.opp_cards[i][k], None)
+            cur = b.opp_named[i][k]
+            if nm and cur and nm != cur and (sim < 0.85 or name_similarity(text, cur) >= 0.5):
+                continue   # its picture named it: a different name has to be read clearly
             # A loose match ("Seinte" read as Selene) only counts if that card's own Power
             # is close to what's on screen; a close match always counts.
             if nm and (sim >= 0.75 or (sim >= 0.6 and _power_fits(nm, b.opp_cards[i][k]))):
                 b.opp_named[i][k] = nm
+                b.opp_sure[i][k] = sim >= 0.75
 
 
 def _merged_names(t, tx, ty, a, b_, b, deck_list):
@@ -1394,6 +1438,7 @@ def _reconcile_lanes(b):
                                               "bx": None, "by": None, "hidden": True})
                     else:
                         b.opp_named[i].append(None)
+                        b.opp_sure[i].append(False)
             if side == "me":
                 for c, p in zip(b.my_cards[i], powers):
                     c["power"] = p
@@ -1578,12 +1623,20 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
                 nm = f"Unknown ({power})"
                 b.problems.append(f"didn't recognise one of your cards at location {i + 1}; treated as no ability")
             b.my_cards[i].append({"name": nm, "power": power, "match": round(d, 1), "bx": bx, "by": by})
-        for bx, by, power in find_lane_cards(scr, OPP_SLOTS[i], LANE_OPP[i]):
+        found = find_lane_cards(scr, OPP_SLOTS[i], LANE_OPP[i])
+        for bx, by, power in found:
             b.opp_cards[i].append(power)
             # Their card, if its art is one the reader knows
             nm, d = identify(scr.crop_img(*board_art_box(bx, by)), "full", None)
             b.opp_named[i].append(nm if nm is not None and d <= BOARD_MATCH_MAX else None)
+            b.opp_sure[i].append(nm is not None and d <= BOARD_MATCH_MAX)
             opp_pos.append((i, len(b.opp_cards[i]) - 1, bx, by))
+        # Their cards kept face down (Lemuria's turn, Dark Dimension): a card back, no badge.
+        # They aren't in the total yet; the advice counts them as cards about to be revealed.
+        b.opp_face_down[i] = sum(
+            1 for sx, sy in OPP_SLOTS[i]
+            if not any(abs(sx - x) < 60 and abs(sy - y) < 60 for x, y, _ in found)
+            and _face_down_card(scr, sx, sy))
 
     if board_text:
         _name_board_cards(b, board_text, opp_pos, deck_list)

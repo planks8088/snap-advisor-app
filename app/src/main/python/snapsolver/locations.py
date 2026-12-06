@@ -170,3 +170,5 @@ location("Onslaught's Citadel", "Ongoing effects here apply an additional time."
 location("Kamar-Taj", "On Reveal effects at this location repeat.", verified=True, reveal_repeat=True)
 location("Tinkerer's Workshop", "+1 Energy this turn.", verified=True)  # only the turn it appears
 location("Daily Bugle", "Get a copy of a card in your opponent's hand.", verified=True)
+# Rewards only (Boosters after the match): nothing changes in play.
+location("Fogwell's Gym", "Both players get double Boosters this game.", verified=True)

@@ -159,6 +159,7 @@ class Session:
         self.prev_turn_cards = None
         self.prev_hand = None    # your hand at the last advice (card names)
         self.prev_hand_cards = None   # ...the ones surely named: (name, cost, power)
+        self.prev_opp = None     # their cards at the last advice: [[(name, power, sure)] x3]
         self.retries = {}        # (turn, what) -> times looked again for a clearer reading
         self.prev_board = None   # your cards at the last advice: [[(name, power)] per location]
         self.seen = set()        # your cards seen this match
@@ -464,6 +465,7 @@ class Session:
 
         self._keep_hand_names(board)
         self._name_from_hand(board)
+        self._keep_opp_names(board)
 
         # Cards that weren't there at the start of last turn were played last turn.
         # (Not knowable for the first turn seen, e.g. when started mid-match.)
@@ -515,6 +517,27 @@ class Session:
                      and adv.ranked[1].play != adv.ranked[0].play)
         return "advice", adv
 
+    def _keep_opp_names(self, board):
+        """Their card at the same spot with the same Power as at the last advice is the same
+        card: a name it was surely given then isn't replaced by a loose read now (Medusa
+        read as "Echo" one turn and "Venus" the next), or lost when nothing is read."""
+        prev = getattr(self, "prev_opp", None)
+        sure = getattr(board, "opp_sure", None) or [[], [], []]
+        if prev:
+            for i in range(3):
+                for k, p in enumerate(board.opp_cards[i]):
+                    if k >= len(prev[i]) or k >= len(board.opp_named[i]):
+                        continue
+                    pn, pp, psure = prev[i][k]
+                    now_sure = k < len(sure[i]) and sure[i][k]
+                    if pn and psure and pp == p and board.opp_named[i][k] != pn and not now_sure:
+                        board.opp_named[i][k] = pn
+                        if k < len(sure[i]):
+                            sure[i][k] = True
+        self.prev_opp = [[(board.opp_named[i][k] if k < len(board.opp_named[i]) else None, p,
+                           k < len(sure[i]) and sure[i][k])
+                          for k, p in enumerate(board.opp_cards[i])] for i in range(3)]
+
     @staticmethod
     def _weak_hand_name(h):
         """A card in hand named only from its numbers, or not at all, or by a picture its
@@ -554,7 +577,8 @@ class Session:
             # (an unrecognised card newly on the board may be the one that left your hand)
             if missing and unknown_now <= unknown_before:
                 for n, cost, power in missing:
-                    fits = [h for h in board.hand if self._weak_hand_name(h) and h["cost"] == cost
+                    fits = [h for h in board.hand if self._weak_hand_name(h)
+                            and (h["cost"] == cost or (h.get("lowered") and h["cost"] < cost))
                             and (h.get("read_power") is None or h["read_power"] == power
                                  or _cut_off(h["read_power"], power))]
                     if len(fits) != 1:
@@ -563,6 +587,8 @@ class Session:
                     if h.get("note"):
                         board.problems = [p for p in board.problems if p != h["note"]]
                     h.update(name=n, power=power, maybe=None, cut=False, note=None, kept=True)
+                    if not h.get("lowered"):
+                        h["cost"] = cost
         if hand_ok:
             self.prev_hand_cards = [
                 (base_name(h["name"]), h["cost"], h["power"]) for h in board.hand

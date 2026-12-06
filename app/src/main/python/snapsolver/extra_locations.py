@@ -836,4 +836,5 @@ loc("Great Web", "where the Web sends cards isn't modelled")
 loc("Westview", NO_EFFECT)   # blank until turn 4; then the new location is read off the screen
 loc("World Forge", "the new locations are unknown, so it's treated as blank")
 loc("The Seventh Cosmos", "the new locations are unknown, so it's treated as blank")
-loc("Time Theater", "copying your last draw isn't modelled")
+# One draw becomes a copy of the last card you drew; Power and plays are untouched.
+loc("Time Theater", NO_EFFECT)

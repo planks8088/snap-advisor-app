@@ -1463,6 +1463,15 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
                     _run(g, o, model, o.n, 48)
             options.sort(key=lambda o: (-o.score, -o.n))
 
+        def fits_in_time(k):
+            """How many of k more games fit before the limit, going by how long games have
+            taken so far (a block of 64 early-turn games is half a second on a phone)."""
+            if not time_limit:
+                return k
+            used = time.time() - t0
+            per = used / max(1, sum(o.n for o in options))
+            return max(0, min(k, int((time_limit - used) / max(per, 1e-5))))
+
         alive = list(options)
         target = max(o.n for o in alive) if alive else n
         while len(alive) > 1 and target < deep:
@@ -1477,7 +1486,10 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
                     break
                 # in steps, so the time limit is checked often on a slow phone
                 while o.n < target and not (time_limit and time.time() - t0 > time_limit):
-                    _run(g, o, model, o.n, min(target, o.n + 64))
+                    k = fits_in_time(min(64, target - o.n))
+                    if k <= 0:
+                        break
+                    _run(g, o, model, o.n, o.n + k)
             alive.sort(key=lambda o: (-o.score, -o.n))
             lead = alive[0]
             se = math.sqrt(max(lead.score * (1 - lead.score), 0.04) / max(1, lead.n))
@@ -1485,12 +1497,15 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
                 break   # clear winner
         # Whatever time is left goes to the last two, so the pick between them is sure.
         while time_limit and len(alive) > 1 and time.time() - t0 < time_limit and alive[0].n < 4 * deep:
+            k = fits_in_time(100) // 2
+            if k < 4:
+                break
             for o in alive[:2]:
-                _run(g, o, model, o.n, o.n + 50)
+                _run(g, o, model, o.n, o.n + min(50, k))
             alive.sort(key=lambda o: -o.score)
         if len(alive) == 1 and alive[0].n < min(deep, 200) and not (
                 time_limit and time.time() - t0 > time_limit):
-            _run(g, alive[0], model, alive[0].n, min(deep, 200))
+            _run(g, alive[0], model, alive[0].n, alive[0].n + fits_in_time(min(deep, 200) - alive[0].n))
     except OutOfTime:
         timed_out = True
         notes.append("Ran out of thinking time; this is the best play found so far.")
@@ -1652,4 +1667,17 @@ def game_from_state(s: dict, notes=None) -> Game:
     for who, i in sorted(ignored):
         notes.append(f"{who.capitalize()} total at {LANE_NAMES[i]} on screen is far from what the cards "
                      "and the location add up to; went by the cards.")
+
+    # Their cards kept face down (Lemuria's turn, Dark Dimension) aren't in the totals on
+    # screen yet, so they're added after lining up with them: cards about to be revealed,
+    # each guessed from the Energy they had (3 face-down cards on turn 4 were played with
+    # 3 Energy: about 2 Power each).
+    down = s.get("opp_face_down") or [0, 0, 0]
+    n = sum(down)
+    if n:
+        each = max(2, round(1.3 * min(max(turn - 1, 1), 6) / n))
+        for i, k in enumerate(down):
+            g.lanes[i].opp_cards.extend([each] * k)
+        where = ", ".join(f"{k} at {LANE_NAMES[i]}" for i, k in enumerate(down) if k)
+        notes.append(f"Their face-down cards ({where}) counted as about {each} Power each.")
     return g
