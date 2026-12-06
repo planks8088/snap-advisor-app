@@ -142,6 +142,7 @@ class Session:
         self.base_model = model
         self.calibration = calibration
         self.model = calibration.adjust(model) if calibration else model
+        self.why = ""
         self.reset()
 
     def reset(self):
@@ -166,6 +167,9 @@ class Session:
         """Turns go 1, 2, 3... so once a match is followed from the start, a change
         in the turn digit means "next turn", whatever the digit was read as. Energy
         is normally the turn number; a different reading is only believed when clear."""
+        if getattr(board, "turn_guessed", False) and not board.final:
+            self._follow_unread_turn(board)
+            return
         raw = "final" if board.final else board.turn
         empty = not any(board.my_cards) and not any(board.opp_cards) and not any(board.my_power or [])
         if empty and raw == 1 and self.turn is not None and self.turn > 1:
@@ -197,6 +201,26 @@ class Session:
                                         or (e > turn + 2 and board.energy_conf < 0.8))):
             if e is not None and e != turn:
                 board.problems.append(f"energy read as {e}; used {turn}")
+            board.energy = turn
+
+    def _follow_unread_turn(self, board):
+        """The End Turn button is lit but its number couldn't be read. A new turn is only
+        believed when the Energy says so: it fills up at the start of each turn and only
+        goes down while you play, so more Energy than when last advised means a new turn."""
+        e = board.energy if board.energy_conf >= 0.6 else None
+        sig = getattr(self, "advised_sig", None)
+        if self.turn is None:
+            turn = board.turn   # not following a match: the Energy is the best guess
+        elif (e is not None and self.advised_turn == self.turn and e >= self.turn + 1
+              and (sig is None or sig[1] is None or e > sig[1])):
+            turn = min(7, self.turn + 1)
+        else:
+            turn = self.turn
+        if turn is None:
+            return
+        self.turn = turn   # raw_turn stays the last number actually read
+        board.turn = turn
+        if board.energy is None or board.energy_conf < 0.6 or not 0 <= board.energy <= turn + 4:
             board.energy = turn
 
     @staticmethod
@@ -291,7 +315,9 @@ class Session:
         """Returns ("game_over" | "waiting" | "advice", advice or None).
 
         assume_stable: the caller already knows the screen has stopped changing
-        (the app compares frames), so one reading is enough."""
+        (the app compares frames), so one reading is enough. self.why: why not, when
+        there's no advice ("advised" when this turn's advice was already given)."""
+        self.why = ""
         if board.phase == "game_over":
             was_playing = self.advised_turn is not None
             if was_playing and self.calibration is not None:
@@ -307,22 +333,37 @@ class Session:
                 self._learn_deck()
             self.reset()
             return ("game_over" if was_playing else "waiting"), None
-        if board.phase != "my_turn" or (board.turn is None and not board.final):
+        if board.phase != "my_turn":
+            self.why = "not your turn yet"
             return "waiting", None
         if board.final_guess and self.turn is not None and self.turn < _last_turn(board) - 2:
-            # "Final turn" from the button's picture alone, early in a followed match: doubt it.
+            # "Final turn" from the button's picture alone, early in a followed match: doubt
+            # it, and follow the match instead (as when the number can't be read).
+            board.final = board.final_guess = False
+            board.turn_guessed = True
+            board.turn = None
+        if board.turn is None and not board.final and not (board.turn_guessed and self.turn is not None):
+            self.why = "couldn't read the turn number"
             return "waiting", None
 
         key = _key(board)
         stable = assume_stable or key == self.last_key
         self.last_key = key
         if not stable:
+            self.why = "waiting for the screen to settle"
             return "waiting", None
         raw = "final" if board.final else board.turn
-        if raw == self.raw_turn and self.turn == self.advised_turn and not self._grew(board):
+        if (not board.turn_guessed and raw == self.raw_turn and self.turn == self.advised_turn
+                and not self._grew(board)):
+            self.why = "advised"
             return "waiting", None
         self._fix_turn_and_energy(board)
+        if board.turn is None:
+            self.why = "couldn't read the turn number"
+            return "waiting", None
         if board.turn == self.advised_turn and not self._grew(board):
+            # (with the number unreadable: most likely still the turn already advised)
+            self.why = "advised" if not board.turn_guessed else "advised?"
             return "waiting", None
         hand_unread = any("couldn't make out the cards in hand" in p for p in board.problems)
         if hand_unread:
@@ -331,6 +372,7 @@ class Session:
             self.retries[key] = self.retries.get(key, 0) + 1
             if self.retries[key] <= 3:
                 board.phase = "retry"
+                self.why = "couldn't read your hand; looking again"
                 return "waiting", None
 
         self._name_from_hand(board)
@@ -481,8 +523,8 @@ class Session:
         reading is clear, adds up and every card and location in play is modelled."""
         from .vision import doubts_from
         out = doubts_from(board)
-        if not_in_deck:
-            out.append("deck list out of date (" + ", ".join(not_in_deck[:3]) + ")")
+        # A card that isn't in your deck list is said in the details, not as a doubt: it
+        # was read off the screen, and only the guess of what you'll draw next is affected.
         for n in adv.notes:
             m = re.match(r"(?:Left|Middle|Right) location '(.+?)' (?:\(|isn't)", n)
             if m and ("isn't modelled" in n or "isn't one I know" in n):

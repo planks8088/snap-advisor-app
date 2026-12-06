@@ -153,6 +153,7 @@ def _flagged(lane, flag):
 def destroy(g, li, inst):
     """Destroy one of your cards (unless something protects it). Returns True if it went."""
     lane = g.lanes[li]
+    check_time()
     if inst not in lane.mine or "indestructible" in inst.d.flags or _flagged(lane, "armor"):
         return False
     if getattr(lane.ld, "no_destroy", False):
@@ -234,6 +235,7 @@ def move(g, inst, src, dst):
 def add_card(g, li, name, power=None, created=True):
     """Put a created card (Rock, DoomBot, ...) on your side of a location, if there's room."""
     lane = g.lanes[li]
+    check_time()
     if len(lane.mine) >= lane.capacity or li in getattr(g, "dead", ()):
         return None
     inst = CardInst(name, turn_played=g.turn, created=created)
@@ -270,7 +272,34 @@ def opp_afflict(g, li, idx, amount):
     return False
 
 
+class OutOfTime(Exception):
+    """The search ran past its hard stop (see advise)."""
+
+
+_hard_stop = [None]   # time.time() after which a running search gives up
+
+
+def check_time():
+    """Called from the steps every simulated game takes, so a search can always be
+    stopped, even if some card's effect were to go round in circles."""
+    t = _hard_stop[0]
+    if t is not None and time.time() > t:
+        raise OutOfTime()
+
+
+def opp_destroy_all(g, li):
+    """Destroy all the opponent's cards at a location, unless something protects them
+    (their Armor there): then none go. Returns how many went."""
+    n = 0
+    while g.lanes[li].opp_cards:
+        if opp_destroy(g, li, 0) is None:
+            break
+        n += 1
+    return n
+
+
 def opp_destroy(g, li, idx):
+    check_time()
     lane = g.lanes[li]
     ofx = getattr(g, "ofx", None)
     if ofx is not None and ofx.has(li, "armor"):
@@ -892,6 +921,7 @@ def _reveal_times(g, li, inst):
 
 
 def play_turn(g, play, opp_rng, model):
+    check_time()
     placed = []
     # Moves happen during your turn, before anything is revealed, so they're decided
     # on the board as it stands (in simulated later turns, by a simple rule).
@@ -1010,6 +1040,7 @@ def play_turn(g, play, opp_rng, model):
 
 
 def start_turn(g, deck_rng):
+    check_time()
     g.turn += 1
     if g.turn == 2:  # Domino: always drawn on turn 2
         for n in [n for n in g.deck if "turn2_draw" in get_card(n).flags]:
@@ -1346,61 +1377,92 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
         # On the phone time is short: look briefly at fewer plays and spend the
         # rest on the few that matter.
         prefilter, quick = min(prefilter, 25), min(quick, 40)
-    plays = legal_plays(g)
-    if len(plays) > prefilter:
-        spread = 2.5 + 0.5 * remaining_opp_energy(g)
-        scored = []
-        for p in plays:
-            gc = g.copy()
-            play_turn(gc, p, None, None)
-            scored.append((static_score(gc, spread), p))
-        scored.sort(key=lambda x: -x[0])
-        plays = [p for _, p in scored[:prefilter]]
+    # A hard stop well past the time limit: whatever happens in a simulated game, the
+    # search ends and the best play found so far is given.
+    _hard_stop[0] = t0 + (1.5 * time_limit + 3 if time_limit else 300)
+    timed_out = False
+    options, alive, dropped = [], [], []
+    try:
+        plays = legal_plays(g)
+        if len(plays) > prefilter or time_limit:
+            # Order by a quick look at the board after each play: the most promising first,
+            # so if time runs short, it's the least promising that get no games.
+            spread = 2.5 + 0.5 * remaining_opp_energy(g)
+            scored = []
+            for p in plays:
+                gc = g.copy()
+                play_turn(gc, p, None, None)
+                scored.append((static_score(gc, spread), p))
+            scored.sort(key=lambda x: -x[0])
+            plays = [p for _, p in scored[:prefilter]]
 
-    # Successive halving: every play gets a short look, the better half gets twice as
-    # many games, and so on, so the time goes to the plays that could be best. All plays
-    # replay the same simulated games (same seeds), so they're compared on equal luck.
-    options = [Option(p) for p in plays]
-    n = 16 if time_limit else max(16, quick // 2)
-    for o in options:
-        _run(g, o, model, 0, n)
-    options.sort(key=lambda o: -o.score)
-    # Moving a Moveable card (Nightcrawler...) this turn, with each of the best plays
-    extra = []
-    for o in options[:4]:
-        for mv in move_options(g, o.play):
-            extra.append(Option(mv + o.play))
-    for o in extra:
-        _run(g, o, model, 0, n)
-    options = sorted(options + extra, key=lambda o: -o.score)
+        # Successive halving: every play gets a short look, the better half gets twice as
+        # many games, and so on, so the time goes to the plays that could be best. All plays
+        # replay the same simulated games (same seeds), so they're compared on equal luck.
+        options = [Option(p) for p in plays]
+        n = 16 if time_limit else max(16, quick // 2)
+        # On a slow phone the first look alone could take all the time: past half the
+        # limit, the rest get fewer games, and the least promising none.
+        for k, o in enumerate(options):
+            used = time.time() - t0
+            if time_limit and used > 0.75 * time_limit and k >= 2:
+                break
+            _run(g, o, model, 0, n if not time_limit or used < 0.5 * time_limit else max(4, n // 4))
+        options = [o for o in options if o.n] or options[:1]
+        options.sort(key=lambda o: -o.score)
+        # Moving a Moveable card (Nightcrawler...) this turn, with each of the best plays
+        extra = []
+        for o in options[:4]:
+            for mv in move_options(g, o.play):
+                extra.append(Option(mv + o.play))
+        for o in extra:
+            if time_limit and time.time() - t0 > 0.75 * time_limit:
+                break
+            _run(g, o, model, 0, n)
+        options = sorted(options + [o for o in extra if o.n], key=lambda o: -o.score)
 
-    alive = list(options)
-    dropped = []
-    target = n
-    while len(alive) > 1 and target < deep:
-        if time_limit and time.time() - t0 > time_limit:
-            break
-        keep_n = max(2, (len(alive) + 1) // 2)
-        dropped += alive[keep_n:]
-        alive = alive[:keep_n]
-        target = min(deep, target * 2)
-        for o in alive:
+        alive = list(options)
+        target = max(o.n for o in alive) if alive else n
+        while len(alive) > 1 and target < deep:
             if time_limit and time.time() - t0 > time_limit:
                 break
-            _run(g, o, model, o.n, target)
-        alive.sort(key=lambda o: -o.score)
-        lead = alive[0]
-        se = math.sqrt(max(lead.score * (1 - lead.score), 0.04) / max(1, lead.n))
-        if len(alive) == 2 and lead.score - alive[1].score > 4 * se:
-            break   # clear winner
-    # Whatever time is left goes to the last two, so the pick between them is sure.
-    while time_limit and len(alive) > 1 and time.time() - t0 < time_limit and alive[0].n < 4 * deep:
-        for o in alive[:2]:
-            _run(g, o, model, o.n, o.n + 50)
-        alive.sort(key=lambda o: -o.score)
-    if len(alive) == 1 and alive[0].n < min(deep, 200) and not (
-            time_limit and time.time() - t0 > time_limit):
-        _run(g, alive[0], model, alive[0].n, min(deep, 200))
+            keep_n = max(2, (len(alive) + 1) // 2)
+            dropped += alive[keep_n:]
+            alive = alive[:keep_n]
+            target = min(deep, target * 2)
+            for o in alive:
+                if time_limit and time.time() - t0 > time_limit:
+                    break
+                # in steps, so the time limit is checked often on a slow phone
+                while o.n < target and not (time_limit and time.time() - t0 > time_limit):
+                    _run(g, o, model, o.n, min(target, o.n + 64))
+            alive.sort(key=lambda o: (-o.score, -o.n))
+            lead = alive[0]
+            se = math.sqrt(max(lead.score * (1 - lead.score), 0.04) / max(1, lead.n))
+            if len(alive) == 2 and lead.score - alive[1].score > 4 * se:
+                break   # clear winner
+        # Whatever time is left goes to the last two, so the pick between them is sure.
+        while time_limit and len(alive) > 1 and time.time() - t0 < time_limit and alive[0].n < 4 * deep:
+            for o in alive[:2]:
+                _run(g, o, model, o.n, o.n + 50)
+            alive.sort(key=lambda o: -o.score)
+        if len(alive) == 1 and alive[0].n < min(deep, 200) and not (
+                time_limit and time.time() - t0 > time_limit):
+            _run(g, alive[0], model, alive[0].n, min(deep, 200))
+    except OutOfTime:
+        timed_out = True
+        notes.append("Ran out of thinking time; this is the best play found so far.")
+    finally:
+        _hard_stop[0] = None
+    if timed_out:
+        seen_opts = {id(o) for o in alive}
+        alive = [o for o in alive if o.n] + [o for o in options + dropped if o.n and id(o) not in seen_opts]
+        alive.sort(key=lambda o: (-o.score, -o.n))
+        dropped = []
+        if not alive:
+            # Not one game finished: the play that looks best on the board, at even odds.
+            first = options[0].play if options else ()
+            alive = [Option(first, draws=1.0, n=1)]
     finalists = alive
     finalists.sort(key=lambda o: (-o.score, -o.n))
     dropped.sort(key=lambda o: (-o.n, -o.score))

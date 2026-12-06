@@ -89,6 +89,8 @@ def doubts_from(b) -> list:
             add("energy unclear")
         elif "couldn't read power at" in p:
             add(f"{where} total unreadable")
+        elif "couldn't read the turn number" in p:
+            add("turn number unclear")
     if b.energy is not None and b.energy_conf < 0.6 and b.phase == "my_turn":
         add("energy unclear")
     return out
@@ -497,6 +499,7 @@ class Board:
     energy_conf: float = 0.0
     final: bool = False             # the End Turn button says "FINAL TURN" instead of "t/6"
     final_guess: bool = False       # ...worked out from the button's picture, not its text
+    turn_guessed: bool = False      # the button is lit but its turn number couldn't be read
     doubts: list = field(default_factory=list)   # what might be misread, in a few words
     locations: list = field(default_factory=lambda: [None, None, None])
     location_text: list = field(default_factory=lambda: ["", "", ""])
@@ -1236,11 +1239,12 @@ def _check_card_powers(b, deck_stats):
 
 def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=None,
                read_location_text=True, deck_list=None, learn=True, location_names=None,
-               button_text=None, hand_text=None, board_text=None, ocr=None) -> Board:
+               button_text=None, hand_text=None, board_text=None, ocr=None, on_turn=None) -> Board:
     """Read everything on screen. Pass the same ocr_cache dict between calls to
     skip re-reading location names that haven't changed. location_names: text
     already read from the three name bands by another OCR (the Android app uses
-    Google's); then Tesseract isn't needed."""
+    Google's); then Tesseract isn't needed. on_turn(turn, final): told as soon as the
+    screen is known to be your turn, before the slow part (cards and hand)."""
     scr = Screen(img)
     ocr_cache = ocr_cache if ocr_cache is not None else {}
     b = Board()
@@ -1271,16 +1275,31 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
             b.final = b.final_guess = True
         # Your turn to play when "t/6" (or "Final Turn") shows on the End Turn button
         # and the button is lit (it's dimmed while the turn is still starting).
-        b.phase = "my_turn" if (b.turn is not None or b.final) and button_active(scr) else "not_my_turn"
+        lit = button_active(scr)
+        if lit and b.turn is None and not b.final:
+            # Lit, but the number on it couldn't be read (something over the button, a
+            # misread): still your turn. The session works out which turn from the match.
+            b.phase = "my_turn"
+            b.turn_guessed = True
+            b.turn_conf = 0.0
+        else:
+            b.phase = "my_turn" if (b.turn is not None or b.final) and lit else "not_my_turn"
     if b.turn is not None and b.energy is not None and b.energy > b.turn + 1 and (
             b.energy_conf < 0.8 or b.energy > b.turn + 4):
         # Bonus energy (Altar of Death, Djinn...) is believed when the number is clear;
         # an unclear one that's well over the turn is likelier a misread digit.
         b.problems.append(f"read energy as {b.energy} on turn {b.turn}; used {b.turn}")
         b.energy = b.turn
-    if b.phase == "my_turn" and b.turn is None and b.energy is not None:
-        b.turn = min(6, b.energy)
-        b.problems.append("couldn't read the turn number; assumed turn = energy")
+    if b.phase == "my_turn" and b.turn is None and not b.final:
+        if b.energy is not None:
+            b.turn = min(6, b.energy)
+        b.turn_guessed = True
+        b.problems.append("couldn't read the turn number; worked out from the match")
+    if on_turn is not None and b.phase == "my_turn":
+        try:
+            on_turn(None if b.turn_guessed else b.turn, b.final)
+        except Exception:
+            pass
 
     opp_pos = []
     for i in range(3):

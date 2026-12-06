@@ -1628,8 +1628,8 @@ def _galactus(g, li, inst):
             for c in list(g.lanes[j].mine):
                 E.destroy(g, j, c)
             g.lanes[j].mine = []
-            while g.lanes[j].opp_cards:
-                E.opp_destroy(g, j, 0)
+            E.opp_destroy_all(g, j)
+            g.lanes[j].opp_cards = []   # the location itself is gone, Armor or not
             g.lanes[j].opp_offset = g.lanes[j].my_offset = 0
         g.dead = tuple(j for j in range(3) if j != li)
 

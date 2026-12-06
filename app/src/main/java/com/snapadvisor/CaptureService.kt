@@ -25,6 +25,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.DisplayMetrics
@@ -67,6 +68,7 @@ class CaptureService : Service() {
     private var worker: Thread? = null
     private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
     private val ocrCache = HashMap<Int, String>()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -179,11 +181,23 @@ class CaptureService : Service() {
         var analysedButton: IntArray? = null   // ...and of its End Turn button
         var analysedAt = 0L
         var lookAgain = false   // that frame wasn't your turn yet (or couldn't be read)
+        var stalled = 0          // frames in a row read without advice for a reason worth checking
+        var diagnosedTurn = -1   // the turn a "no advice" screenshot was last saved for
+        val watchdog = Runnable { overlay?.setStatus("Still working…\n(this is taking long)") }
         while (running) {
             try {
                 Thread.sleep(400)
                 // The open details panel covers the board, so frames now would be misread.
-                if (overlay?.expanded == true) continue
+                // But the End Turn button isn't covered: when it changes (a new turn), close
+                // the details and carry on reading.
+                if (overlay?.expanded == true) {
+                    val f = grab(w, h) ?: continue
+                    val b = buttonThumb(f)
+                    f.recycle()
+                    if (analysedButton != null && !sameButton(b, analysedButton)) overlay?.closeDetails()
+                    previous = null
+                    continue
+                }
                 val frame = grab(w, h) ?: continue
                 // Only read a frame once the screen has stopped changing (same as the
                 // previous frame), and only once per settled screen.
@@ -213,16 +227,35 @@ class CaptureService : Service() {
                 val names = readLocationNames(frame)
                 // The advisor can ask for the text in any part of this frame (one card's name).
                 val reader = FrameText(frame)
+                // If a reading ever took far too long, say so rather than sit on old advice.
+                mainHandler.postDelayed(watchdog, 25_000)
                 val out = try {
                     JSONObject(bridge.callAttr("analyze", frameFile.absolutePath, names, true, thinking, reader).toString())
                 } finally {
+                    mainHandler.removeCallbacks(watchdog)
                     frame.recycle()
                 }
                 val state = out.optString("state")
+                val why = out.optString("why")
                 // Look again soon when it isn't your turn yet, or a frame couldn't be read well
-                // (a hand that couldn't be made out: no advice from a half-read hand).
-                lookAgain = state == "error" || (state == "waiting" && out.optString("phase") in setOf("not_my_turn", "retry"))
+                // (a hand that couldn't be made out: no advice from a half-read hand; a turn
+                // number that couldn't be read).
+                lookAgain = state == "error" || (state == "waiting" &&
+                    (out.optString("phase") in setOf("not_my_turn", "retry") || why == "couldn't read the turn number"))
+                // A screen that keeps giving no advice for a reason other than "already advised"
+                // or "not your turn": save it (with what was read) so it can be checked.
+                stalled = if (state == "waiting" && why.isNotEmpty() && why != "advised" && why != "not your turn yet") stalled + 1 else 0
+                val turnNow = out.optInt("turn", 0)
+                if (stalled >= 3 && turnNow != diagnosedTurn && getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
+                        .getBoolean(MainActivity.KEY_SAVE_SHOTS, false)) {
+                    diagnosedTurn = turnNow
+                    saveForTraining(frameFile, turnNow, out.optString("debug"), "snap_noadvice")
+                }
                 when (state) {
+                    "waiting" -> {
+                        if (out.has("short")) overlay?.setAdvice(out.optString("short"), out.optString("long"))
+                        else if (out.has("status")) overlay?.setStatus(out.optString("status"))
+                    }
                     "advice" -> {
                         overlay?.setAdvice(out.optString("short"), out.optString("long"))
                         if (getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
@@ -263,7 +296,7 @@ class CaptureService : Service() {
      * advisor read and advised is printed in a panel under the game's picture, so a
      * screenshot sent for checking shows how it was understood.
      */
-    private fun saveForTraining(frame: File, turn: Int, debug: String = "") {
+    private fun saveForTraining(frame: File, turn: Int, debug: String = "", prefix: String = "snap") {
         val file = if (debug.isBlank()) frame else try {
             withReadingPanel(frame, debug)
         } catch (e: Throwable) {
@@ -272,7 +305,7 @@ class CaptureService : Service() {
         }
         try {
             val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, "snap_turn${turn}_${System.currentTimeMillis()}.jpg")
+                put(MediaStore.Images.Media.DISPLAY_NAME, "${prefix}_turn${turn}_${System.currentTimeMillis()}.jpg")
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
                 if (Build.VERSION.SDK_INT >= 29) {
                     put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/SnapAdvisor")
@@ -341,6 +374,7 @@ class CaptureService : Service() {
      * A name is only re-read when its part of the screen changes.
      */
     private fun readLocationNames(frame: Bitmap): String {
+        val start = SystemClock.elapsedRealtime()
         val bands = arrayOf(intArrayOf(40, 340, 1020), intArrayOf(392, 692, 995), intArrayOf(745, 1045, 1020))
         val s = frame.width / 1080f
         val dy = (frame.height / s - 2316f) / 2f
@@ -370,6 +404,7 @@ class CaptureService : Service() {
         names.put(readButton(frame, s, dy))
         names.put(readHandNames(frame, s, dy))
         names.put(readLines(frame, s, dy, 430f, 1730f))   // names on board cards, both sides
+        names.put(SystemClock.elapsedRealtime() - start)   // how long this took, in ms
         return names.toString()
     }
 

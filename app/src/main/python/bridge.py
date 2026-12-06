@@ -5,6 +5,7 @@ analyze(jpeg_path, names_json) -> JSON text   (once per captured frame)
 """
 import json
 import os
+import time
 import traceback
 
 _state = {}
@@ -38,8 +39,10 @@ def analyze(jpeg_path, names_json, stable=False, progress=None, reader=None):
     """progress: optional object with report(str), told when a new turn's advice starts.
     reader: optional object with read(x0, y0, x1, y1) -> the text in that part of the
     frame (the phone's text reader), used for one card's name at a time."""
+    t0 = time.time()
     try:
-        _state["session"].on_think = (lambda t: progress.report(t)) if progress is not None else None
+        sess = _state["session"]
+        sess.on_think = (lambda t: progress.report(t)) if progress is not None else None
         from PIL import Image
         from snapsolver.vision import read_board
 
@@ -47,6 +50,12 @@ def analyze(jpeg_path, names_json, stable=False, progress=None, reader=None):
         img.load()
         names = json.loads(names_json) if names_json else None
         button = hand_text = board_text = None
+        phone_text = 0.0   # 7th entry: seconds the phone spent reading text before this call
+        if names and len(names) > 6:
+            try:
+                phone_text = float(names[6]) / 1000.0
+            except (TypeError, ValueError):
+                pass
         if names and len(names) > 4:   # 5th entry: names on the cards in hand, with positions
             hand_text = names[4] if isinstance(names[4], list) else None
         if names and len(names) > 5:   # 6th entry: names on the board's cards
@@ -57,13 +66,42 @@ def analyze(jpeg_path, names_json, stable=False, progress=None, reader=None):
         if reader is not None:
             def ocr(x0, y0, x1, y1):
                 return str(reader.read(float(x0), float(y0), float(x1), float(y1)) or "")
+        shown = []
+
+        def on_turn(turn, final):
+            # A new turn: say so straight away, so the bubble doesn't sit on last turn's
+            # advice while the cards are read and the best play is worked out.
+            if progress is None or sess.advised_turn is None:
+                return
+            if (turn is not None and turn > sess.advised_turn) or (final and sess.advised_turn < 6):
+                shown.append(True)
+                try:
+                    progress.report("Reading the board…\n(turn " + ("final" if final else str(turn)) + ")")
+                except Exception:
+                    pass
+
         board = read_board(img, deck_stats=_state["stats"], deck_list=_state["deck"],
                            location_names=names, button_text=button, hand_text=hand_text,
-                           board_text=board_text, ocr=ocr)
-        state, adv = _state["session"].feed(board, assume_stable=bool(stable))
-        out = {"state": state, "turn": board.turn, "phase": board.phase}
-        out["debug"] = _debug_text(board, adv, button, names, hand_text, board_text)
-        sess = _state["session"]
+                           board_text=board_text, ocr=ocr, on_turn=on_turn)
+        reading = time.time() - t0
+        # Thinking time: about 8 seconds from the frame to the advice in all, so a slow
+        # reading leaves less (never under 3 s, never over 6 s).
+        sess.time_limit = max(3.0, min(6.0, 8.0 - reading - phone_text))
+        state, adv = sess.feed(board, assume_stable=bool(stable))
+        out = {"state": state, "turn": board.turn, "phase": board.phase, "why": getattr(sess, "why", "")}
+        timing = f"Time: text {phone_text:.1f}s, reading {reading:.1f}s"
+        if adv is not None:
+            timing += f", thinking {adv.seconds:.1f}s ({sum(o.n for o in adv.ranked)} games, limit {sess.time_limit:.1f}s)"
+        timing += f", total {phone_text + time.time() - t0:.1f}s"
+        out["debug"] = _debug_text(board, adv, button, names, hand_text, board_text) + "\n" + timing
+        if state == "waiting":
+            out["debug"] = "No advice: " + (out["why"] or "-") + "\n" + out["debug"]
+            last = _state.get("last")
+            if shown and out["why"] in ("advised", "advised?") and last:
+                # "Reading…" was shown, but it's the turn already advised: put that back.
+                out["short"], out["long"] = last["short"], last["long"]
+            elif out["why"] in ("couldn't read the turn number", "couldn't read your hand; looking again"):
+                out["status"] = "Looking again…\n(" + out["why"].split(";")[0] + ")"
         if state == "game_over" and sess.deck_update:
             added, removed = sess.deck_update
             sess.deck_update = None

@@ -20,7 +20,8 @@ import kotlin.math.abs
  * The screen recording sees the bubble too, so while it's small it stays in the
  * strip at the top of the screen (player names and avatars), which the reader
  * never looks at; it can be dragged sideways. While the details are open the
- * advisor pauses reading, and the details close by themselves after a while.
+ * advisor pauses reading; they close by themselves after 15 seconds, or as soon
+ * as the End Turn button changes (a new turn).
  */
 class Overlay(private val ctx: Context) {
     private val PURPLE = 0xFF8A5CFF.toInt()
@@ -118,7 +119,12 @@ class Overlay(private val ctx: Context) {
         view.maxWidth = (320 * density).toInt()
         view.text = longText
         main.removeCallbacks(autoClose)
-        main.postDelayed(autoClose, 30_000)
+        main.postDelayed(autoClose, 15_000)
+    }
+
+    /** Close the details (a new turn has started: the advisor needs to see the board). */
+    fun closeDetails() = main.post {
+        if (expanded) collapse()
     }
 
     private fun collapse() {

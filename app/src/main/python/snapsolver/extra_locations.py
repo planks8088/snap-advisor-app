@@ -461,8 +461,7 @@ def _rickety(g, li):
     if len(ln.mine) + len(ln.opp_cards) > 1:
         for c in list(ln.mine):
             E.destroy(g, li, c)
-        while ln.opp_cards:
-            E.opp_destroy(g, li, 0)
+        E.opp_destroy_all(g, li)
 
 
 loc("Rickety Bridge", end_of_turn=_rickety)
@@ -517,8 +516,7 @@ def _hala(g, li):
         for c in list(g.lanes[li].mine):
             E.destroy(g, li, c)
     elif t[li] < m[li]:
-        while g.lanes[li].opp_cards:
-            E.opp_destroy(g, li, 0)
+        E.opp_destroy_all(g, li)
 
 
 loc("Hala", end_of_turn=after_turn(4, _hala))
