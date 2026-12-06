@@ -35,8 +35,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Named with its version (snap-advisor_v27.apk); the same file is also kept
+          # as snap-advisor.apk so the usual download link keeps working.
+          cp app/build/outputs/apk/debug/app-debug.apk snap-advisor_v${{ github.run_number }}.apk
           cp app/build/outputs/apk/debug/app-debug.apk snap-advisor.apk
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest snap-advisor.apk \
-            --title "Snap Advisor (build ${{ github.run_number }})" \
+          gh release create latest snap-advisor_v${{ github.run_number }}.apk snap-advisor.apk \
+            --title "Snap Advisor v${{ github.run_number }}" \
             --notes "Open this page on your phone and tap snap-advisor.apk to download it, then open the file to install."

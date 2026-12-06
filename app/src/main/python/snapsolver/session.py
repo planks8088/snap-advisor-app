@@ -147,6 +147,7 @@ class Session:
 
     def reset(self):
         self.last_key = None
+        self.unstable_count = 0
         self.advised_turn = None
         self.advised_sig = None  # (hand size, Energy, your cards on board) at the last advice
         self.advised_opp = None  # the opponent's side then
@@ -299,9 +300,10 @@ class Session:
         except OSError:
             pass
         deck = list(self.deck)
-        # Only a card surely yours joins the list: seen among your played cards in two
-        # readings, in your hand and then played, or in your hand on two turns with its
-        # name read (or its picture a close match). One misread doesn't add a card.
+        # Only a card you surely played joins the list: seen among your played cards in two
+        # readings, or in your hand and then played. One misread doesn't add a card.
+        # Learns faster than before, but never from one misread: a card in your hand on two
+        # turns with its name read (or its picture a close match) joins too.
         new = [n for n in sorted(self.seen) if n not in deck
                and (self.seen_board.get(n, 0) >= 2
                     or (self.seen_board.get(n, 0) >= 1 and self.seen_hand.get(n, 0) >= 1)
@@ -383,8 +385,16 @@ class Session:
         stable = assume_stable or key == self.last_key
         self.last_key = key
         if not stable:
-            self.why = "waiting for the screen to settle"
-            return "waiting", None
+            # During animations the board keeps changing. After several readings of the
+            # same turn, give advice anyway so the advisor doesn't get stuck.
+            self.unstable_count = getattr(self, "unstable_count", 0) + 1
+            if self.unstable_count < 4 or board.turn is None:
+                self.why = "waiting for the screen to settle"
+                return "waiting", None
+            # Force through after a few unstable frames on this turn
+            self.why = "screen still animating; advising anyway"
+        else:
+            self.unstable_count = 0
         raw = "final" if board.final else board.turn
         if (not board.turn_guessed and raw == self.raw_turn and self.turn == self.advised_turn
                 and not self._grew(board)):
@@ -447,13 +457,15 @@ class Session:
         extra = self._not_in_deck(board)
         if extra:
             names = extra[0] if len(extra) == 1 else ", ".join(extra[:-1]) + " and " + extra[-1]
-            notes.append(f"{names} {'is' if len(extra) == 1 else 'are'}n't in your saved deck list. The "
-                         "cards on screen are used as read; only the guess of what you'll draw next is "
-                         "rough. The app adds a card it's sure of after the match, or update the list.")
+            # Softer warning; the engine still uses what's on screen
+            notes.append(f"Deck note: {names} not in list (learning after match).")
         g = game_from_state(board.to_state(self.deck), notes=notes)
         adv = advise(g, model=self.model, notes=notes, time_limit=self.time_limit)
         self.predictions.append((board.turn, adv.best.score))
         adv.doubts = self._doubts(board, extra, adv)
+        if adv.doubts:
+            # Surface vision issues clearly so the user knows to double-check
+            adv.notes.append("Low confidence: check hand/locations if advice feels off.")
         adv.close = (len(adv.ranked) > 1 and adv.ranked[0].score - adv.ranked[1].score < 0.03
                      and adv.ranked[1].play != adv.ranked[0].play)
         return "advice", adv

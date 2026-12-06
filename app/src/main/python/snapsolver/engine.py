@@ -1278,12 +1278,27 @@ class Advice:
         return honest(opt.score, self.turn)
 
     def short(self):
-        """Fits in a phone notification."""
+        """Fits in the bubble (it must stay above the board): the play, the odds and a
+        confidence word, and the runner-up only when it's about as good with other cards
+        or places. The reasons and the other options are in the details (tap)."""
         p = round(100 * self.shown(self.best))
         play = "\n".join(play_lines(self.best.play)) or "Pass"
+        close = None
+        if len(self.ranked) > 1:
+            alt = self.ranked[1]
+            gap = self.shown(self.best) - self.shown(alt)
+            if gap < 0.03 and sorted(alt.play) != sorted(self.best.play):
+                close = describe_play(alt.play)
+                if len(close) > 34:   # first step only
+                    close = play_lines(alt.play)[0] + " …"
+        conf = "Low" if getattr(self, "doubts", None) else ("Med" if close else "High")
         if self.cubes == "RETREAT":
-            return f"RETREAT · win ~{p}%\nIf you stay:\n{play}"
-        return f"{play}\nWin ~{p}% · {self.cubes}"
+            out = f"RETREAT · win ~{p}% · {conf}\nIf you stay:\n{play}"
+        else:
+            out = f"{play}\nWin ~{p}% · {self.cubes} · {conf}"
+        if close:
+            out += f"\nAs good: {close}"
+        return out
 
     def long(self, top=4):
         lines = [f"Best: {describe_play(self.best.play)}",
@@ -1373,6 +1388,11 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
 
     if g.turn <= 2:
         deep = min(deep, 200)  # early on, plays are close and a lot can still happen
+    # Late and already ahead: fewer sims needed
+    if g.turn >= 5:
+        mine, theirs = powers(g)
+        if sum(mine) > sum(theirs) + 8:
+            deep = min(deep, 150)
     if time_limit:
         # On the phone time is short: look briefly at fewer plays and spend the
         # rest on the few that matter.
@@ -1392,7 +1412,18 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
             for p in plays:
                 gc = g.copy()
                 play_turn(gc, p, None, None)
-                scored.append((static_score(gc, spread), p))
+                base = static_score(gc, spread)
+                # Early bonuses for strong location setups
+                bonus = 0.0
+                if g.turn <= 3:
+                    for li, ln in enumerate(gc.lanes):
+                        if len(ln.mine) == 1 and ln.ld.card_bonus:
+                            bonus += 0.04   # Atlantis-style solo +5
+                        if ln.ld.reveal_repeat and any(get_card(c.name).on_reveal for c in ln.mine):
+                            bonus += 0.02   # Wong-style double On Reveal
+                        if ln.ld.ongoing_repeat:
+                            bonus += 0.02
+                scored.append((base + bonus, p))
             scored.sort(key=lambda x: -x[0])
             plays = [p for _, p in scored[:prefilter]]
 

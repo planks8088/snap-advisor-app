@@ -162,7 +162,7 @@ class CaptureService : Service() {
             overlay?.setStatus("Snap Advisor\nloading cards…")
             val msg = bridge.callAttr("start", filesDir.absolutePath, MainActivity.deckJson(this)).toString()
             Log.i(TAG, msg)
-            overlay?.setStatus("Snap Advisor\nwatching…")
+            overlay?.setStatus("Snap Advisor $version\nwatching…")
         } catch (e: Throwable) {
             Log.e(TAG, "start failed", e)
             overlay?.setAdvice("Couldn't start\n(tap)", e.toString())
@@ -307,9 +307,18 @@ class CaptureService : Service() {
      * advisor read and advised is printed in a panel under the game's picture, so a
      * screenshot sent for checking shows how it was understood.
      */
+    /** The app's version ("v27": the GitHub build number), shown so screenshots say which build. */
+    private val version: String by lazy {
+        try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
     private fun saveForTraining(frame: File, turn: Int, debug: String = "", prefix: String = "snap") {
         val file = if (debug.isBlank()) frame else try {
-            withReadingPanel(frame, debug)
+            withReadingPanel(frame, "App $version\n" + debug)
         } catch (e: Throwable) {
             Log.e(TAG, "couldn't add the reading panel", e)
             frame
