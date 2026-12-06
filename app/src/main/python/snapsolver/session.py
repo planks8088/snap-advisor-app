@@ -148,6 +148,8 @@ class Session:
     def reset(self):
         self.last_key = None
         self.advised_turn = None
+        self.advised_sig = None  # (hand size, Energy, your cards on board) at the last advice
+        self.advised_opp = None  # the opponent's side then
         self.played_turn = {}
         self.prev_turn_cards = None
         self.prev_hand = None    # your hand at the last advice (card names)
@@ -206,14 +208,32 @@ class Session:
 
     def _follow_unread_turn(self, board):
         """The End Turn button is lit but its number couldn't be read. A new turn is only
-        believed when the Energy says so: it fills up at the start of each turn and only
-        goes down while you play, so more Energy than when last advised means a new turn."""
+        believed when the screen says so:
+        - more Energy than when last advised: it fills up at the start of each turn and
+          only goes down while you play; or
+        - the cards were revealed and you drew: while you play, your cards only move from
+          hand to board (their count together stays the same) and the opponent's side
+          doesn't change; after a turn, you've drawn one more and their side has changed.
+          (This covers a last turn with no more Energy than the turn before.)
+        Moving on a turn by mistake would put the whole match a turn out, so both need
+        to hold: a single misread isn't enough."""
         e = board.energy if board.energy_conf >= 0.6 else None
         sig = getattr(self, "advised_sig", None)
+        new = False
+        if self.turn is not None and self.advised_turn == self.turn:
+            if e is not None and e >= self.turn + 1 and (sig is None or sig[1] is None or e > sig[1]):
+                new = True
+            elif sig is not None:
+                hand, energy, cards = self._sig(board)
+                drew = hand + cards > sig[0] + sig[2] and hand >= 1
+                opp_before = getattr(self, "advised_opp", None)
+                opp_now = self._opp_sig(board)
+                revealed = opp_before is not None and opp_now != opp_before and opp_now[1] >= opp_before[1]
+                not_spent = e is None or sig[1] is None or e >= sig[1]
+                new = drew and revealed and not_spent
         if self.turn is None:
             turn = board.turn   # not following a match: the Energy is the best guess
-        elif (e is not None and self.advised_turn == self.turn and e >= self.turn + 1
-              and (sig is None or sig[1] is None or e > sig[1])):
+        elif new:
             turn = min(7, self.turn + 1)
         else:
             turn = self.turn
@@ -223,6 +243,11 @@ class Session:
         board.turn = turn
         if board.energy is None or board.energy_conf < 0.6 or not 0 <= board.energy <= turn + 4:
             board.energy = turn
+
+    @staticmethod
+    def _opp_sig(board):
+        """The opponent's side: Power at each location and how many cards."""
+        return (tuple(board.opp_power or []), sum(len(l) for l in board.opp_cards))
 
     @staticmethod
     def _sig(board):
@@ -411,6 +436,7 @@ class Session:
 
         self.advised_turn = board.turn
         self.advised_sig = self._sig(board)
+        self.advised_opp = self._opp_sig(board)
         self._note_seen(board)
         if getattr(self, "on_think", None):
             try:

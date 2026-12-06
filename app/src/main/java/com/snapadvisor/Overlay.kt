@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
@@ -113,9 +114,20 @@ class Overlay(private val ctx: Context) {
         return y.coerceIn(0, maxY)
     }
 
+    /** Lines the closed bubble may have: it must stay in the top strip, above the
+     *  opponent's cards, which the advisor reads off the screen (the bubble is in the
+     *  screen it reads). Longer advice ends in "…"; the details have all of it. */
+    private fun collapsedLines(): Int {
+        val pad = 2 * (8 * density) + 2 * (3 * density) + 4 * density
+        val room = topStrip - pad
+        return (room / view.lineHeight).toInt().coerceAtLeast(3)
+    }
+
     private fun expand() {
         if (longText.isEmpty()) return
         expanded = true
+        view.maxLines = Int.MAX_VALUE
+        view.ellipsize = null
         view.maxWidth = (320 * density).toInt()
         view.text = longText
         main.removeCallbacks(autoClose)
@@ -130,6 +142,8 @@ class Overlay(private val ctx: Context) {
     private fun collapse() {
         main.removeCallbacks(autoClose)
         view.maxWidth = (140 * density).toInt()
+        view.maxLines = collapsedLines()
+        view.ellipsize = TextUtils.TruncateAt.END
         view.text = shortText
         expanded = false
         // back into the top strip once the size has settled

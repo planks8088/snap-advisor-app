@@ -114,7 +114,9 @@ def analyze(jpeg_path, names_json, stable=False, progress=None, reader=None):
             head = ""
             if doubts:
                 # Not safe to follow blindly: say what to check, first thing in the bubble.
-                head = "⚠ CHECK: " + doubts[0] + (f" (+{len(doubts) - 1} more)" if len(doubts) > 1 else "") + "\n"
+                # Kept short so the bubble stays above the board: the whole doubt is in the details.
+                first = doubts[0] if len(doubts[0]) <= 46 else doubts[0][:44].rsplit(" ", 1)[0] + "…"
+                head = "⚠ CHECK: " + first + (f" (+{len(doubts) - 1} more)" if len(doubts) > 1 else "") + "\n"
             sure = "" if doubts else " ✓"
             out["short"] = head + adv.short() + f"\n(turn {board.turn}, {board.energy} energy){sure}"
             if doubts:
