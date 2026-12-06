@@ -21,10 +21,10 @@ EFFECTS = {
     "Iron Man Champion": [("mult", 2, None)],
     "Blue Marvel": [("bonus_all", 1, None)],
     "Ka-Zar": [("bonus_all", 0.3, None)],          # +1 to their 1-Cost cards
-    "Patriot": [("bonus_all", 0.8, None)],         # +2 to their cards with no abilities
+    "Patriot": [("bonus_all", 1.0, None)],         # +2 to their cards with no abilities
     "Typhoid Mary": [("bonus_here", -2, None)],
-    "Captain America": [("bonus_here", 0.7, None)],
-    "Captain America Champion": [("bonus_here", 0.7, None)],
+    "Captain America": [("bonus_here", 1.0, None)],    # +1 to their other cards here
+    "Captain America Champion": [("bonus_here", 1.0, None)],
     "Punisher": [("per_my_card", 1, None)],
     "Lizard": [("lizard", -4, None)],
     "Red Skull": [("my_each", 2, (0, 99))],
@@ -36,6 +36,10 @@ EFFECTS = {
     "Ebony Maw": [("no_opp_play", None, None)],
     "Mercury": [("no_my_move", None, None)],
     "Onslaught": [("onslaught", None, None)],
+    # These two grow themselves once the location fills up: roughly, each card they add
+    # there brings that closer.
+    "Ant-Man": [("bonus_here", 0.5, None)],        # +3 once their side here is full
+    "Mojo": [("bonus_here", 1.2, None)],           # +6 once both sides here are full
 }
 
 
@@ -114,10 +118,12 @@ def known_deck_note(fx):
     if not fx:
         return ""
     names = {b for _, b in fx.known}
-    if {"Squirrel Girl", "Ka-Zar", "Blue Marvel"} & names and len(names) >= 2:
-        return "They look like a lot-of-small-cards deck: expect many low-Cost plays."
-    if {"Iron Man", "Onslaught", "Mystique"} & names:
-        return "They play Ongoing boosts: the location with their Iron Man is worth double to them."
+    if {"Squirrel Girl", "Ka-Zar", "Blue Marvel", "Ant-Man"} & names and len(names) >= 2:
+        return "They look like a zoo (lots of small cards) deck: expect many low-Cost plays."
+    if {"Iron Man", "Onslaught", "Mystique", "Wong"} & names:
+        return "They play Ongoing / On Reveal boosts: their Iron Man or Wong location is dangerous."
+    if "Cosmo" in names or "Professor X" in names:
+        return "They have lockdown tools (Cosmo / Professor X)."
     if any(get_card(n).cost >= 5 for n in names):
         return "They've shown big cards: expect a strong final turn."
     return ""

@@ -985,6 +985,7 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
         if nm == c["name"]:   # the name confirms the guess
             notes[c["x"]] = None
             c["maybe"] = None
+            c["sure"] = True
             learnable.add(c["x"])
             continue
         guessed = c["x"] in notes   # named from cost and power, not from its art
@@ -998,9 +999,12 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
         if c["power"] is None:
             c["power"] = d.power
         notes[c["x"]] = None
+        c["sure"] = True
         learnable.add(c["x"])
 
     for c in cards:
+        if c.get("match") is not None and c["match"] <= 0.45 and not notes.get(c["x"]):
+            c["sure"] = True   # its picture matched one already learned, closely
         if learn and c["x"] in learnable and c["name"] != "?" and not c["name"].startswith("Unknown") \
                 and not (c.get("match") is not None and c["match"] <= 0.45):   # already known well
             learn_art(c["name"], scr.crop_img(*boxes[c["x"]]))

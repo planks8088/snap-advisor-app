@@ -156,6 +156,7 @@ class Session:
         self.seen = set()        # your cards seen this match
         self.seen_board = {}     # card -> readings it was seen among your played cards
         self.seen_hand = {}      # card -> readings it was seen in your hand
+        self.seen_hand_sure = {}  # ...with its printed name read, or its picture a close match
         self.prev_lanes = None   # card name -> location, last turn
         self.moved = {}          # card name -> times you moved it
         self.played_by_name = {}
@@ -249,6 +250,10 @@ class Session:
                 if not b.startswith("Unknown") and not is_created(b):
                     self.seen.add(b)
                     where[b] = where.get(b, 0) + 1
+        for n in {h["name"] for h in board.hand if h.get("sure")}:
+            b = base_name(n)
+            if not b.startswith("Unknown") and not is_created(b):
+                self.seen_hand_sure[b] = self.seen_hand_sure.get(b, 0) + 1
 
     def _learn_deck(self):
         """After a match: cards you played that aren't in your deck list replace deck-list
@@ -269,10 +274,13 @@ class Session:
         except OSError:
             pass
         deck = list(self.deck)
-        # Only a card you surely played joins the list: seen among your played cards in two
-        # readings, or in your hand and then played. One misread doesn't add a card.
+        # Only a card surely yours joins the list: seen among your played cards in two
+        # readings, in your hand and then played, or in your hand on two turns with its
+        # name read (or its picture a close match). One misread doesn't add a card.
         new = [n for n in sorted(self.seen) if n not in deck
-               and (self.seen_board.get(n, 0) >= 2 or (self.seen_board.get(n, 0) >= 1 and self.seen_hand.get(n, 0) >= 1))]
+               and (self.seen_board.get(n, 0) >= 2
+                    or (self.seen_board.get(n, 0) >= 1 and self.seen_hand.get(n, 0) >= 1)
+                    or self.seen_hand_sure.get(n, 0) >= 2)]
         if not new:
             return
         recent = [set(m) for m in hist[-3:]]
@@ -413,8 +421,9 @@ class Session:
         extra = self._not_in_deck(board)
         if extra:
             names = extra[0] if len(extra) == 1 else ", ".join(extra[:-1]) + " and " + extra[-1]
-            notes.append(f"{names} {'is' if len(extra) == 1 else 'are'}n't in your deck list, so the cards "
-                         "you're likely to draw next may be off. Update your deck in the app.")
+            notes.append(f"{names} {'is' if len(extra) == 1 else 'are'}n't in your saved deck list. The "
+                         "cards on screen are used as read; only the guess of what you'll draw next is "
+                         "rough. The app adds a card it's sure of after the match, or update the list.")
         g = game_from_state(board.to_state(self.deck), notes=notes)
         adv = advise(g, model=self.model, notes=notes, time_limit=self.time_limit)
         self.predictions.append((board.turn, adv.best.score))
