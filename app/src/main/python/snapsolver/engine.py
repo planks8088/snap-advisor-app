@@ -1672,6 +1672,12 @@ def game_from_state(s: dict, notes=None) -> Game:
     # screen yet, so they're added after lining up with them: cards about to be revealed,
     # each guessed from the Energy they had (3 face-down cards on turn 4 were played with
     # 3 Energy: about 2 Power each).
+    # Your own face-down cards (Lemuria): where you played them, at their own Power.
+    for i, names in enumerate(s.get("my_face_down") or []):
+        for nm in names:
+            if len(g.lanes[i].mine) < g.lanes[i].capacity:
+                g.lanes[i].mine.append(CardInst(nm, turn_played=max(0, turn - 1)))
+                notes.append(f"Your face-down {nm} counted at {LANE_NAMES[i]}.")
     down = s.get("opp_face_down") or [0, 0, 0]
     n = sum(down)
     if n:

@@ -122,6 +122,10 @@ def _creatable(deck, locations):
 
 # Locations that turn a card played there into another card
 TRANSFORM_ON_PLAY = {"Tarnax IV"}
+# Locations that put a copy of a card played there somewhere else
+COPY_ELSEWHERE = {"Sinister London"}
+# Locations that keep cards face down for a while (your own show as your card back)
+NO_REVEAL = {"Lemuria"}
 
 
 def _lasting(name):
@@ -160,6 +164,8 @@ class Session:
         self.prev_hand = None    # your hand at the last advice (card names)
         self.prev_hand_cards = None   # ...the ones surely named: (name, cost, power)
         self.prev_opp = None     # their cards at the last advice: [[(name, power, sure)] x3]
+        self.prev_locations = []
+        self.advised_plays = None
         self.retries = {}        # (turn, what) -> times looked again for a clearer reading
         self.prev_board = None   # your cards at the last advice: [[(name, power)] per location]
         self.seen = set()        # your cards seen this match
@@ -315,7 +321,8 @@ class Session:
         from .cards import base_name
         from .extra import is_created
         for where, names in ((self.seen_hand, [h["name"] for h in board.hand]),
-                             (self.seen_board, [c["name"] for lane in board.my_cards for c in lane])):
+                             (self.seen_board, [c["name"] for lane in board.my_cards for c in lane
+                                               if not c.get("weak")])):
             for n in set(names):
                 b = base_name(n)
                 if not b.startswith("Unknown") and not is_created(b):
@@ -466,6 +473,7 @@ class Session:
         self._keep_hand_names(board)
         self._name_from_hand(board)
         self._keep_opp_names(board)
+        self._face_down_mine(board)
 
         # Cards that weren't there at the start of last turn were played last turn.
         # (Not knowable for the first turn seen, e.g. when started mid-match.)
@@ -508,6 +516,7 @@ class Session:
             notes.append(f"Deck note: {names} not in list (learning after match).")
         g = game_from_state(board.to_state(self.deck), notes=notes)
         adv = advise(g, model=self.model, notes=notes, time_limit=self.time_limit)
+        self.advised_plays = [p for p in adv.best.play if len(p) == 2 and isinstance(p[1], int)]
         self.predictions.append((board.turn, adv.best.score))
         adv.doubts = self._doubts(board, extra, adv)
         if adv.doubts:
@@ -516,6 +525,35 @@ class Session:
         adv.close = (len(adv.ranked) > 1 and adv.ranked[0].score - adv.ranked[1].score < 0.03
                      and adv.ranked[1].play != adv.ranked[0].play)
         return "advice", adv
+
+    def _face_down_mine(self, board):
+        """Your cards kept face down (Lemuria's turn): they show as your card back, with no
+        Power badge, so the reader doesn't see them. A card advised last turn that has left
+        your hand and isn't on the board is taken to be there, face down, where it was
+        advised."""
+        from collections import Counter
+        from .cards import base_name
+        locs = [l for l in list(board.locations) + list(getattr(self, "prev_locations", [])) if l]
+        plays = getattr(self, "advised_plays", None)
+        if not plays or not any(l in NO_REVEAL for l in locs):
+            return
+        if any("couldn't make out the cards in hand" in p for p in board.problems):
+            return
+        hand = Counter(base_name(h["name"]) for h in board.hand)
+        on_board = Counter(c["name"] for lane in board.my_cards for c in lane)
+        down = [[], [], []]
+        for name, li in plays:
+            if hand[name] or on_board[name]:
+                continue
+            if len(board.my_cards[li]) + len(down[li]) >= 4:
+                continue
+            down[li].append(name)
+        if any(down):
+            board.my_face_down = down
+            from .engine import LANE_NAMES
+            for li, names in enumerate(down):
+                for n in names:
+                    board.problems.append(f"your {n} at {LANE_NAMES[li]} is face down; counted as played there")
 
     def _keep_opp_names(self, board):
         """Their card at the same spot with the same Power as at the last advice is the same
@@ -607,7 +645,20 @@ class Session:
         hand_now = Counter(base_name(h["name"]) for h in board.hand)
         maybe_before = getattr(self, "prev_maybe", {})   # hand guesses: name -> other names it could be
         prev = self.prev_board
-        unknown = lambda c: c["name"].startswith("Unknown") and not c.get("hidden")
+        hand_ok = not any("couldn't make out the cards in hand" in p for p in board.problems)
+        # (a copy made last turn can show up after that location is gone: Eternals' Ark
+        # flooded Sinister London)
+        copying = any(l in COPY_ELSEWHERE for l in list(board.locations) + list(getattr(self, "prev_locations", []))
+                      if l)
+        # A guessed picture match that names a card still in your hand is wrong (your deck
+        # has one of each; only an effect like Sinister London's makes copies).
+        for lane in board.my_cards:
+            for c in lane:
+                if c.get("weak") and hand_ok and hand_now[c["name"]] and not copying:
+                    c["name"], c["weak"] = f"Unknown ({c['power']})", False
+        # Guessed names are open to what's known below, and kept only if nothing is.
+        guess = {id(c): c["name"] for lane in board.my_cards for c in lane if c.get("weak")}
+        unknown = lambda c: (c["name"].startswith("Unknown") or id(c) in guess) and not c.get("hidden")
         resolved = Counter()
         settled = set()   # (location, position) of unrecognised cards that needn't be doubted
         if prev is None and board.turn == 1:
@@ -628,7 +679,7 @@ class Session:
                     if k < len(prev[i]) and prev[i][k][1] == c["power"]:
                         name, was_settled = prev[i][k][0], prev[i][k][2]
                         if not name.startswith("Unknown"):
-                            c["name"] = name
+                            c["name"], c["weak"] = name, False
                         if not name.startswith("Unknown") or was_settled:
                             resolved[i] += 1
                             settled.add((i, k))
@@ -648,18 +699,20 @@ class Session:
                                                for n, _, _ in l2 if n == name)
                         stayed = all(here_now[n] + (1 if n == name else 0) >= m for n, m in here_before.items())
                         if not name.startswith("Unknown") and stayed and elsewhere <= before_elsewhere:
-                            c["name"] = name
+                            c["name"], c["weak"] = name, False
                             resolved[i] += 1
                             settled.add((i, k))
                             continue
                     todo.append((i, k, c))
-            now = Counter(c["name"] for lane in board.my_cards for c in lane)
+            now = Counter(c["name"] for lane in board.my_cards for c in lane if id(c) not in guess)
             before = Counter(n for lane in prev for n, _, _ in lane)
+            # (cards that arrived since the last advice and are named for sure: the ones a
+            # copying location could have copied)
+            arrived = now - before
             # 2. Known cards gone from where they were: moved (or destroyed).
             gone = [(n, p) for lane in prev for n, p, _ in lane
                     if not n.startswith("Unknown") and now[n] < before[n]]
             # 3. Cards that left your hand, less those recognised as newly played.
-            hand_ok = not any("couldn't make out the cards in hand" in p for p in board.problems)
             left = (self.prev_hand - hand_now) if self.prev_hand is not None and hand_ok else Counter()
             left = left - Counter({n: max(0, now[n] - before[n]) for n in now})
             # Clear matches first (moved with the same Power, or played with its own Power),
@@ -672,17 +725,23 @@ class Session:
                     moved = [n for n, p in gone if p == c["power"]]
                     played = [] if transformed else sorted(set(left.elements()))
                     exact = [n for n in played if get_card(n).power == c["power"]]
+                    # Sinister London: a copy of the card just played there, with its Power
+                    copies = sorted({x["name"] for lane in board.my_cards for x in lane
+                                     if x is not c and arrived[x["name"]] and x["power"] == c["power"]
+                                     and id(x) not in guess}) if copying else []
                     pick = None
                     if len(set(moved)) == 1:
                         pick = moved[0]
                         gone.remove(next(x for x in gone if x[0] == pick))
                     elif not moved and len(exact) == 1:
                         pick = exact[0]
+                    elif not moved and not exact and len(copies) == 1:
+                        pick = copies[0]
                     elif not strict and not moved and len(played) == 1:
                         pick = played[0]
                     if pick:
                         if not pick.startswith("Unknown"):
-                            c["name"] = pick
+                            c["name"], c["weak"] = pick, False
                         if left[pick] > 0:
                             left[pick] -= 1
                         todo.remove((i, k, c))
@@ -690,6 +749,8 @@ class Session:
                             continue   # it was only a guess in hand, and the guess matters
                         resolved[i] += 1
                         settled.add((i, k))
+                    elif not strict and id(c) in guess:
+                        todo.remove((i, k, c))   # nothing known says otherwise: keep the guess
                     elif not strict:
                         cands = moved + played + [n for n, _ in gone]
                         if transformed and not moved:
@@ -714,6 +775,7 @@ class Session:
         if not any("couldn't make out the cards in hand" in p for p in board.problems):
             self.prev_hand = hand_now
         self.prev_maybe = {base_name(h["name"]): h["maybe"] for h in board.hand if h.get("maybe")}
+        self.prev_locations = list(board.locations)
         self.prev_board = [[(c["name"], c["power"], (i, k) in settled or not unknown(c))
                             for k, c in enumerate(lane)] for i, lane in enumerate(board.my_cards)]
 

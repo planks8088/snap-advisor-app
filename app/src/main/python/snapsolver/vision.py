@@ -416,6 +416,38 @@ def _face_down_card(scr, sx, sy):
     return ((b > 170) & (b - g > 70) & (b - r > 10)).mean() >= 0.4
 
 
+def _effect_name(name, sure, i, k):
+    """Their card's name as the advice uses it: a guessed name (a picture match past 0.7,
+    a loose read) is only kept when that card has no Ongoing ability; a wrong Ongoing
+    would change every lane's sums (Captain America taken for Blue Marvel)."""
+    if not name:
+        return name
+    is_sure = i < len(sure) and k < len(sure[i]) and sure[i][k]
+    if is_sure:
+        return name
+    try:
+        from .cards import get_card
+        if "Ongoing" in (get_card(name).text or ""):
+            return None
+    except Exception:
+        return None
+    return name
+
+
+def _snap_logo_at(board_text, sx, sy):
+    """The phone read the SNAP logo ("SNAP", "SNA P", "BNAP") of a card back in this spot."""
+    cx, cy = sx - 62, sy + 71   # middle of the card's art, from its Power badge spot
+    for item in board_text or ():
+        try:
+            t, tx, ty = str(item.get("t", "")), float(item.get("x")), float(item.get("y"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if re.fullmatch(r"[SB5$][NM]A[PR]", re.sub(r"[^A-Z0-9$]", "", t.upper())) \
+                and abs(tx - cx) <= 60 and abs(ty - cy) <= 70:
+            return True
+    return False
+
+
 def board_art_box(bx, by):
     return (bx - 112, by + 18, bx - 12, by + 125)
 
@@ -543,6 +575,7 @@ class Board:
     unrevealed: list = field(default_factory=lambda: [False, False, False])   # "Will be revealed..."
     opp_face_down: list = field(default_factory=lambda: [0, 0, 0])   # their cards shown as card backs
     opp_sure: list = field(default_factory=lambda: [[], [], []])     # their names: art or clearly read
+    my_face_down: list = field(default_factory=lambda: [[], [], []])  # your cards kept face down (names)
     my_power: list = field(default_factory=lambda: [None, None, None])
     opp_power: list = field(default_factory=lambda: [None, None, None])
     my_cards: list = field(default_factory=lambda: [[], [], []])
@@ -564,8 +597,10 @@ class Board:
             "opp_power": [p if p is not None else 0 for p in self.opp_power],
             "opp_count": [len(l) for l in self.opp_cards],
             "opp_cards": [[c for c in lane] for lane in self.opp_cards],
-            "opp_named": [list(lane) for lane in self.opp_named],
+            "opp_named": [[_effect_name(n, self.opp_sure, i, k) for k, n in enumerate(lane)]
+                          for i, lane in enumerate(self.opp_named)],
             "opp_face_down": list(self.opp_face_down),
+            "my_face_down": [list(l) for l in self.my_face_down],
             "hand": [h["name"] for h in self.hand],
             "hand_stats": {h["name"]: (h["cost"], h["power"]) for h in self.hand},
             "deck_list": deck_list,
@@ -575,7 +610,8 @@ class Board:
         lanes = []
         for i, nm in enumerate(("L", "M", "R")):
             loc = self.locations[i] or "?"
-            mine = ", ".join(f"{c['name']} {c['power']}" for c in self.my_cards[i]) or "-"
+            mine = ", ".join([f"{c['name']} {c['power']}" for c in self.my_cards[i]]
+                             + [f"{n} (face down)" for n in (self.my_face_down[i] if i < len(self.my_face_down) else [])]) or "-"
             named = self.opp_named[i] if i < len(self.opp_named) else []
             theirs = ", ".join(f"{(named[k] if k < len(named) and named[k] else '?')} {p}"
                                for k, p in enumerate(self.opp_cards[i]))
@@ -670,6 +706,7 @@ HAND_PITCH = 228            # spacing of cards in a 4-card hand
 HAND_MATCH_MAX = 0.72       # art distance above which a hand card counts as unrecognised
 BOARD_MATCH_MAX = 0.8
 BOARD_DECK_MATCH_MAX = 0.78
+BOARD_SURE_MATCH = 0.7       # board matches past this are guesses the session can overrule
 HAND_CENTRE_COST_X = 450.5  # cost-badge x of the middle of the hand
 
 
@@ -1204,8 +1241,11 @@ def _name_board_cards(b, board_text, opp_pos, deck_list):
             fits_now = not c["name"].startswith("Unknown") and name_similarity(text, c["name"]) >= 0.6
             if nm and deck_list and not _could_be_mine(nm, deck_list, b.locations):
                 nm = None   # your cards come from your deck (or were made by something in play)
+            if fits_now:
+                c["weak"] = False   # the name on it agrees with the picture
             if nm and nm != c["name"] and not fits_now and (c["name"].startswith("Unknown") or sim >= 0.8):
                 c["name"] = nm
+                c["weak"] = sim < 0.75
                 b.problems = [p for p in b.problems
                               if not (p.startswith("didn't recognise one of your cards") and f"location {i + 1}" in p)]
         else:
@@ -1622,21 +1662,28 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
             if nm is None or d > BOARD_DECK_MATCH_MAX:
                 nm = f"Unknown ({power})"
                 b.problems.append(f"didn't recognise one of your cards at location {i + 1}; treated as no ability")
-            b.my_cards[i].append({"name": nm, "power": power, "match": round(d, 1), "bx": bx, "by": by})
+            # A match past 0.7 is a guess (a Namor copy came out as Iron Man at 0.7-0.8):
+            # what the session knows (this card last turn, the card that left your hand)
+            # comes first.
+            weak = not nm.startswith("Unknown") and d > BOARD_SURE_MATCH
+            b.my_cards[i].append({"name": nm, "power": power, "match": round(d, 2), "bx": bx, "by": by,
+                                  "weak": weak})
         found = find_lane_cards(scr, OPP_SLOTS[i], LANE_OPP[i])
         for bx, by, power in found:
             b.opp_cards[i].append(power)
             # Their card, if its art is one the reader knows
             nm, d = identify(scr.crop_img(*board_art_box(bx, by)), "full", None)
             b.opp_named[i].append(nm if nm is not None and d <= BOARD_MATCH_MAX else None)
-            b.opp_sure[i].append(nm is not None and d <= BOARD_MATCH_MAX)
+            b.opp_sure[i].append(nm is not None and d <= BOARD_SURE_MATCH)
             opp_pos.append((i, len(b.opp_cards[i]) - 1, bx, by))
         # Their cards kept face down (Lemuria's turn, Dark Dimension): a card back, no badge.
         # They aren't in the total yet; the advice counts them as cards about to be revealed.
+        # Card backs can be any design the player picked: the blue default is seen by its
+        # colour, any other by the SNAP logo on it, read by the phone.
         b.opp_face_down[i] = sum(
             1 for sx, sy in OPP_SLOTS[i]
             if not any(abs(sx - x) < 60 and abs(sy - y) < 60 for x, y, _ in found)
-            and _face_down_card(scr, sx, sy))
+            and (_face_down_card(scr, sx, sy) or _snap_logo_at(board_text, sx, sy)))
 
     if board_text:
         _name_board_cards(b, board_text, opp_pos, deck_list)
