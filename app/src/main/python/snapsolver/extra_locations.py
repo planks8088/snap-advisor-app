@@ -833,7 +833,7 @@ loc("Ego", "it plays your cards for you, so the advice doesn't apply here")
 loc("Jean Grey School", NO_EFFECT)
 loc("New York", NO_EFFECT)
 loc("Great Web", "where the Web sends cards isn't modelled")
-loc("Westview", "the new location is unknown, so it's treated as blank")
+loc("Westview", NO_EFFECT)   # blank until turn 4; then the new location is read off the screen
 loc("World Forge", "the new locations are unknown, so it's treated as blank")
 loc("The Seventh Cosmos", "the new locations are unknown, so it's treated as blank")
 loc("Time Theater", "copying your last draw isn't modelled")

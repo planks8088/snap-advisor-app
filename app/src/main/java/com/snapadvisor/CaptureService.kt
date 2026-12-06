@@ -184,6 +184,8 @@ class CaptureService : Service() {
         var stalled = 0          // frames in a row read without advice for a reason worth checking
         var diagnosedTurn = -1   // the turn a "no advice" screenshot was last saved for
         val watchdog = Runnable { overlay?.setStatus("Still working…\n(this is taking long)") }
+        var prevButton: IntArray? = null   // End Turn button in the last frame
+        var lastStill = SystemClock.elapsedRealtime()   // when the whole screen last held still
         while (running) {
             try {
                 Thread.sleep(400)
@@ -202,9 +204,20 @@ class CaptureService : Service() {
                 // Only read a frame once the screen has stopped changing (same as the
                 // previous frame), and only once per settled screen.
                 val thumb = thumbnail(frame)
-                val settled = previous != null && similar(thumb, previous)
+                val button = buttonThumb(frame)
+                val rows = handRows(frame)
+                val now = SystemClock.elapsedRealtime()
+                val still = previous != null && similar(thumb, previous)
+                if (still) lastStill = now
+                // Some locations animate across the board all turn (Mindscape before it swaps
+                // hands, swirls): the whole screen never holds still. After 2 seconds of that,
+                // a frame whose hand and End Turn button are still, and most of the rest too,
+                // counts as settled.
+                val busy = !still && previous != null && prevButton != null && now - lastStill >= 2000 &&
+                    sameButton(button, prevButton) && quiet(thumb, previous, rows)
                 previous = thumb
-                if (!settled) {
+                prevButton = button
+                if (!still && !busy) {
                     frame.recycle()
                     continue
                 }
@@ -212,10 +225,8 @@ class CaptureService : Service() {
                 // small change to the whole screen, but it's what says you can play: compare
                 // the button on its own. And if the last frame read wasn't your turn yet, look
                 // again every so often even when nothing seems to have changed.
-                val button = buttonThumb(frame)
-                val seen = analysed != null && similar(thumb, analysed) &&
+                val seen = analysed != null && (similar(thumb, analysed) || (busy && quiet(thumb, analysed, rows))) &&
                     analysedButton != null && sameButton(button, analysedButton)
-                val now = SystemClock.elapsedRealtime()
                 if (seen && !(lookAgain && now - analysedAt >= 1500)) {
                     frame.recycle()
                     continue
@@ -526,6 +537,34 @@ class CaptureService : Service() {
         var total = 0L
         for (i in a.indices) total += kotlin.math.abs(a[i] - b[i])
         return total.toDouble() / a.size < 12.0
+    }
+
+    /** Thumbnail rows (of 78) that show your hand. */
+    private fun handRows(frame: Bitmap): IntRange {
+        val s = frame.width / 1080f
+        val dy = (frame.height / s - 2316f) / 2f
+        val r0 = (((1500 + dy) * s) / frame.height * 78).toInt().coerceIn(0, 77)
+        val r1 = (((1990 + dy) * s) / frame.height * 78).toInt().coerceIn(r0, 77)
+        return r0..r1
+    }
+
+    /** Same screen apart from a lively part: a location's animation (Mindscape's streaks
+     *  before it swaps hands, swirls, the doubled cube) can keep a good part of the screen
+     *  moving all turn, however strongly. Your hand must be still (no card being picked
+     *  up or dragged) and at least 60% of the screen unchanged. */
+    private fun quiet(a: IntArray, b: IntArray, handRows: IntRange): Boolean {
+        var hand = 0
+        var handCount = 0
+        var all = 0
+        for (i in a.indices) {
+            val moved = kotlin.math.abs(a[i] - b[i]) > 20
+            if (moved) all++
+            if (i / 36 in handRows) {
+                handCount++
+                if (moved) hand++
+            }
+        }
+        return (handCount == 0 || hand <= handCount * 0.12) && all <= a.size * 0.4
     }
 
     /** Same screen, allowing for the game's small background animations. */
