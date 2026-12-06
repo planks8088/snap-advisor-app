@@ -105,11 +105,15 @@ def strip_reading_panel(img: Image.Image) -> Image.Image:
     med = np.median(g[:, ::4], axis=1)
     if med[-1] < 230:
         return img
-    dark = np.nonzero(med < 200)[0]
-    if not len(dark):
-        return img
-    cut = int(dark[-1]) + 1
-    if cut < h * 0.6 or h - cut < 40:
+    # The panel starts where the rows turn white and stay mostly white to the bottom
+    # (a line of dense text can make one row's middle value dark).
+    white = med >= 230
+    cut = None
+    for r in range(int(h * 0.6), h - 40):
+        if white[r:r + 8].all() and white[r:].mean() > 0.6 and not white[max(0, r - 8):r].all():
+            cut = r
+            break
+    if cut is None:
         return img
     return img.crop((0, 0, w, cut))
 
@@ -1041,7 +1045,14 @@ def _name_board_cards(b, board_text, opp_pos, deck_list):
             t, tx, ty = str(item.get("t", "")), float(item.get("x")), float(item.get("y"))
         except (TypeError, ValueError, AttributeError):
             continue
-        best = min(targets, key=lambda tg: abs(tg[3] - tx) + 2 * abs(tg[4] - ty))
+        near = sorted(targets, key=lambda tg: abs(tg[3] - tx) + 2 * abs(tg[4] - ty))
+        best = near[0]
+        if len(near) > 1:
+            pair = _merged_names(t, tx, ty, near[0], near[1], b, deck_list)
+            if pair:
+                for tg, part in pair:
+                    texts.setdefault(tg[:3], []).append((ty, tx, part))
+                continue
         if abs(best[3] - tx) <= 80 and abs(best[4] - ty) <= 45:
             texts.setdefault(best[:3], []).append((ty, tx, t))
     for (side, i, k), parts in texts.items():
@@ -1060,6 +1071,45 @@ def _name_board_cards(b, board_text, opp_pos, deck_list):
             nm, sim = card_by_name(text, None, b.opp_cards[i][k], None)
             if nm and sim >= 0.6:
                 b.opp_named[i][k] = nm
+
+
+def _merged_names(t, tx, ty, a, b_, b, deck_list):
+    """The phone sometimes reads two cards' names side by side as one line
+    ("STORAO NIGHTCRAWLER"), placed between the two cards: then the whole line would go
+    to one card, naming it after its neighbour. Split such a line where its two halves
+    best match two names, the left half for the left card. Returns [(target, text)]."""
+    if a[0] != b_[0] or a[1] != b_[1] or abs(a[4] - b_[4]) > 40:
+        return None   # not two cards side by side on the same side of one location
+    left, right = sorted((a, b_), key=lambda tg: tg[3])
+    if not (left[3] + 20 < tx < right[3] - 20) or max(abs(left[4] - ty), abs(right[4] - ty)) > 45:
+        return None   # not sitting between them
+    words = t.split()
+    if len(words) < 2:
+        return None
+    lists = deck_list if a[0] == "me" else None
+    best = None
+    for j in range(1, len(words)):
+        l_txt, r_txt = " ".join(words[:j]), " ".join(words[j:])
+        (ln, ls), (rn, rs) = card_by_name(l_txt, None, None, lists), card_by_name(r_txt, None, None, lists)
+        if ln and rn and ln != rn and (best is None or ls + rs > best[0]):
+            best = (ls + rs, l_txt, r_txt)
+    if best is None or best[0] < 1.2:
+        return None
+    return [(left, best[1]), (right, best[2])]
+
+
+def _unlikely_power(b, side, i, k, p):
+    """A Power far above what that card has (20+ for one the reader doesn't know)."""
+    from .cards import get_card
+    name = b.my_cards[i][k]["name"] if side == "me" else (
+        b.opp_named[i][k] if k < len(b.opp_named[i]) else None)
+    if not name or name.startswith("Unknown"):
+        return p >= 20
+    try:
+        base = get_card(name).power
+    except Exception:
+        return p >= 20
+    return base is None or p > base + 9
 
 
 _LOOKALIKE = {frozenset(p) for p in ("89", "68", "38", "56", "08", "06", "17", "39", "69", "58")}
@@ -1086,6 +1136,24 @@ def _fix_lane_totals(b):
             known = sum(powers)
             st, sk = str(total), str(known)
             if known > total and len(sk) > len(st) and (sk.startswith(st) or sk.endswith(st)):
+                # ...unless one card picked up a stray digit instead ("6" read as "26"):
+                # dropping it makes the cards add up exactly, and that number is unlikely
+                # for that card. Then the total was right and the card is fixed.
+                stray = None
+                for k, p in enumerate(powers):
+                    if p >= 10 and _unlikely_power(b, side, i, k, p):
+                        for alt in (p % 10, p // 10):
+                            if known - p + alt == total:
+                                stray = (k, p, alt)
+                                break
+                if stray:
+                    k, p, alt = stray
+                    if side == "me":
+                        b.my_cards[i][k]["power"] = alt
+                    else:
+                        b.opp_cards[i][k] = alt
+                    b.problems.append(f"a {alt} at location {i + 1} was read as {p}; worked it out from the total")
+                    continue
                 if side == "me":
                     b.my_power[i] = known
                 else:

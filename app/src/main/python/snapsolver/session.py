@@ -508,6 +508,25 @@ class Session:
                             resolved[i] += 1
                             settled.add((i, k))
                         continue
+                    # 1b. Same place, Power changed a little (Mosh Pit's +1, a buff): the
+                    # same card, as long as nothing left this location (which would shift
+                    # the cards after it) and that name isn't somewhere else now.
+                    if k < len(prev[i]) and c["power"] is not None and prev[i][k][1] is not None \
+                            and abs(c["power"] - prev[i][k][1]) <= 5 and len(lane) >= len(prev[i]):
+                        name = prev[i][k][0]
+                        here_before = Counter(n for n, _, _ in prev[i] if not n.startswith("Unknown"))
+                        here_now = Counter(x["name"] for x in lane)
+                        # (more of that name elsewhere than before: it may have moved there)
+                        elsewhere = sum(1 for j, l2 in enumerate(board.my_cards) if j != i
+                                        for x in l2 if x["name"] == name)
+                        before_elsewhere = sum(1 for j, l2 in enumerate(prev) if j != i
+                                               for n, _, _ in l2 if n == name)
+                        stayed = all(here_now[n] + (1 if n == name else 0) >= m for n, m in here_before.items())
+                        if not name.startswith("Unknown") and stayed and elsewhere <= before_elsewhere:
+                            c["name"] = name
+                            resolved[i] += 1
+                            settled.add((i, k))
+                            continue
                     todo.append((i, k, c))
             now = Counter(c["name"] for lane in board.my_cards for c in lane)
             before = Counter(n for lane in prev for n, _, _ in lane)
