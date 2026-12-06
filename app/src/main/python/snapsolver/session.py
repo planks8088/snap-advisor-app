@@ -158,6 +158,7 @@ class Session:
         self.played_turn = {}
         self.prev_turn_cards = None
         self.prev_hand = None    # your hand at the last advice (card names)
+        self.prev_hand_cards = None   # ...the ones surely named: (name, cost, power)
         self.retries = {}        # (turn, what) -> times looked again for a clearer reading
         self.prev_board = None   # your cards at the last advice: [[(name, power)] per location]
         self.seen = set()        # your cards seen this match
@@ -180,10 +181,9 @@ class Session:
             return
         raw = "final" if board.final else board.turn
         empty = not any(board.my_cards) and not any(board.opp_cards) and not any(board.my_power or [])
-        if empty and raw == 1 and self.turn is not None and self.turn > 1:
+        if (empty and raw == 1 and self.turn is not None and self.turn > 1) or self._starts_new_match(board, raw):
             # The end screen was missed: this is a new match.
-            self.played_turn, self.prev_turn_cards, self.advised_turn = {}, None, None
-            self.turn = None
+            self._new_match()
         clear = (isinstance(raw, int) and board.turn_conf >= 0.6 and 1 <= raw <= 7
                  and (self.turn is None or raw >= self.turn))
         if board.final:
@@ -222,6 +222,9 @@ class Session:
           (This covers a last turn with no more Energy than the turn before.)
         Moving on a turn by mistake would put the whole match a turn out, so both need
         to hold: a single misread isn't enough."""
+        if self.turn is not None and self.turn >= 4 and any(getattr(board, "unrevealed", None) or []):
+            # A location still to be revealed (all three are out by turn 3): a new match.
+            self._new_match()
         e = board.energy if board.energy_conf >= 0.6 else None
         sig = getattr(self, "advised_sig", None)
         new = False
@@ -248,6 +251,43 @@ class Session:
         board.turn = turn
         if board.energy is None or board.energy_conf < 0.6 or not 0 <= board.energy <= turn + 4:
             board.energy = turn
+
+    def _starts_new_match(self, board, raw):
+        """A turn read clearly as 1 or 2 (3 at most) while following a match well past it:
+        that match ended without its end screen being seen (a retreat, a missed frame) and
+        a new one has begun. The turn only goes up within a match, so one more sign is
+        needed: a location still to be revealed (all three are out by turn 3), or the
+        Energy read clearly as that turn with almost nothing of yours on the board."""
+        if self.turn is None or not isinstance(raw, int) or board.turn_conf < 0.6:
+            return False
+        if raw > 3 or self.turn < raw + 2:
+            return False
+        if any(getattr(board, "unrevealed", None) or []):
+            return True
+        energy_fits = board.energy == raw and board.energy_conf >= 0.6
+        mine = sum(len(l) for l in board.my_cards)
+        return raw <= 2 and energy_fits and mine <= 2
+
+    def _new_match(self):
+        """Start following a new match: what the last one showed of your deck is kept."""
+        if self.advised_turn is not None:
+            self._learn_deck()
+        update = self.deck_update
+        self.reset()
+        self.deck_update = update
+
+    def reading_deck(self, deck_list):
+        """Your deck list for reading cards, plus the cards seen for sure in your hand or
+        on your side this match that aren't in it yet (a card you've just added to your
+        deck): they're yours, so a card in hand can be named as one of them."""
+        from .cards import base_name
+        from .extra import is_created
+        out = list(deck_list or [])
+        for n in sorted(set(self.seen_hand_sure) | {n for n, k in self.seen_board.items() if k >= 2}):
+            b = base_name(n)
+            if b not in out and not b.startswith("Unknown") and not is_created(b):
+                out.append(b)
+        return out
 
     @staticmethod
     def _opp_sig(board):
@@ -280,7 +320,7 @@ class Session:
                 if not b.startswith("Unknown") and not is_created(b):
                     self.seen.add(b)
                     where[b] = where.get(b, 0) + 1
-        for n in {h["name"] for h in board.hand if h.get("sure")}:
+        for n in {h["name"] for h in board.hand if h.get("sure") or h.get("kept")}:
             b = base_name(n)
             if not b.startswith("Unknown") and not is_created(b):
                 self.seen_hand_sure[b] = self.seen_hand_sure.get(b, 0) + 1
@@ -422,6 +462,7 @@ class Session:
                 self.why = "couldn't read your hand; looking again"
                 return "waiting", None
 
+        self._keep_hand_names(board)
         self._name_from_hand(board)
 
         # Cards that weren't there at the start of last turn were played last turn.
@@ -473,6 +514,60 @@ class Session:
         adv.close = (len(adv.ranked) > 1 and adv.ranked[0].score - adv.ranked[1].score < 0.03
                      and adv.ranked[1].play != adv.ranked[0].play)
         return "advice", adv
+
+    @staticmethod
+    def _weak_hand_name(h):
+        """A card in hand named only from its numbers, or not at all, or by a picture its
+        Power doesn't bear out."""
+        if h.get("sure") or h.get("kept"):
+            return False
+        n = h["name"]
+        if n.startswith("Unknown") or h.get("maybe") or h.get("cut"):
+            return True
+        m, rp = h.get("match"), h.get("read_power")
+        return m is not None and m > 0.45 and rp is not None and rp != h["power"]
+
+    def _keep_hand_names(self, board):
+        """A card surely named in your hand at the last advice, that you haven't played and
+        isn't in your hand by name now, is still there: a card now named only from its
+        numbers (or not at all) with that Cost, and a Power that fits what was read, is
+        that card. (Odin's 10 read as "1" was named Hulk from the deck list.)"""
+        from collections import Counter
+        from .cards import base_name
+        from .vision import _cut_off
+        prev = getattr(self, "prev_hand_cards", None)
+        hand_ok = not any("couldn't make out the cards in hand" in p for p in board.problems)
+        if prev and hand_ok:
+            now = Counter(base_name(h["name"]) for h in board.hand)
+            on_board = Counter(c["name"] for lane in board.my_cards for c in lane)
+            before = Counter(n for lane in (self.prev_board or []) for n, _, _ in lane)
+            unknown_now = sum(v for n, v in on_board.items() if n.startswith("Unknown"))
+            unknown_before = sum(v for n, v in before.items() if n.startswith("Unknown"))
+            missing = []
+            for n, cost, power in prev:
+                if now[n] > 0:
+                    now[n] -= 1
+                elif on_board[n] > before[n]:
+                    before[n] += 1      # played
+                else:
+                    missing.append((n, cost, power))
+            # (an unrecognised card newly on the board may be the one that left your hand)
+            if missing and unknown_now <= unknown_before:
+                for n, cost, power in missing:
+                    fits = [h for h in board.hand if self._weak_hand_name(h) and h["cost"] == cost
+                            and (h.get("read_power") is None or h["read_power"] == power
+                                 or _cut_off(h["read_power"], power))]
+                    if len(fits) != 1:
+                        continue
+                    h = fits[0]
+                    if h.get("note"):
+                        board.problems = [p for p in board.problems if p != h["note"]]
+                    h.update(name=n, power=power, maybe=None, cut=False, note=None, kept=True)
+        if hand_ok:
+            self.prev_hand_cards = [
+                (base_name(h["name"]), h["cost"], h["power"]) for h in board.hand
+                if h["name"] != "?" and not h["name"].startswith("Unknown") and not h.get("maybe")
+                and not self._weak_hand_name(h) and (h.get("kept") or h.get("sure") or not h.get("note"))]
 
     def _name_from_hand(self, board):
         """Name your cards on the board that the reader couldn't recognise, from what it
@@ -605,6 +700,10 @@ class Session:
                 "didn't add up", "was read as", "first digit was cut off", "is hidden", "couldn't read power"))]
             if fixed:
                 out.append("check the totals before retreating")
+            for p in board.problems:
+                m = re.search(r"card in hand was named (.+?) from your deck", p)
+                if m:
+                    out.append(f"is {m.group(1)} in your hand? Check before retreating")
         return out
 
     def _doubts_list(self, board, not_in_deck, adv):

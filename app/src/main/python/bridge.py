@@ -80,7 +80,8 @@ def analyze(jpeg_path, names_json, stable=False, progress=None, reader=None):
                 except Exception:
                     pass
 
-        board = read_board(img, deck_stats=_state["stats"], deck_list=_state["deck"],
+        # (with the cards seen for sure this match that aren't in your list yet)
+        board = read_board(img, deck_stats=_state["stats"], deck_list=sess.reading_deck(_state["deck"]),
                            location_names=names, button_text=button, hand_text=hand_text,
                            board_text=board_text, ocr=ocr, on_turn=on_turn)
         reading = time.time() - t0
@@ -102,7 +103,8 @@ def analyze(jpeg_path, names_json, stable=False, progress=None, reader=None):
                 out["short"], out["long"] = last["short"], last["long"]
             elif out["why"] in ("couldn't read the turn number", "couldn't read your hand; looking again"):
                 out["status"] = "Looking again…\n(" + out["why"].split(";")[0] + ")"
-        if state == "game_over" and sess.deck_update:
+        if sess.deck_update:
+            # (after a match, or when a new one started without its end screen being seen)
             added, removed = sess.deck_update
             sess.deck_update = None
             _set_deck(sess.deck)

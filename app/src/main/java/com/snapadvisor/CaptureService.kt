@@ -262,6 +262,11 @@ class CaptureService : Service() {
                     diagnosedTurn = turnNow
                     saveForTraining(frameFile, turnNow, out.optString("debug"), "snap_noadvice")
                 }
+                val learned = out.optJSONArray("deck")
+                if (state != "game_over" && learned != null && learned.length() > 0) {
+                    // A new match began without the last one's end screen: keep what it taught
+                    saveDeck(learned)
+                }
                 when (state) {
                     "waiting" -> {
                         if (out.has("short")) overlay?.setAdvice(out.optString("short"), out.optString("long"))
@@ -278,10 +283,7 @@ class CaptureService : Service() {
                         val deck = out.optJSONArray("deck")
                         if (deck != null && deck.length() > 0) {
                             // Learned from the match: cards you played that weren't in your list
-                            val names = (0 until deck.length()).joinToString("\n") { deck.getString(it) }
-                            getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).edit()
-                                .putString(MainActivity.KEY_DECK, names)
-                                .putBoolean(DeckBuilderActivity.KEY_DECK_CHANGED, true).apply()
+                            saveDeck(deck)
                             overlay?.setAdvice("Match over\n" + out.optString("deck_note"),
                                 out.optString("deck_note") + "\n\nThe app updated your deck list from the " +
                                     "cards you played. Change it on the app's main screen if it's wrong.")
@@ -314,6 +316,13 @@ class CaptureService : Service() {
         } catch (e: Exception) {
             ""
         }
+    }
+
+    private fun saveDeck(deck: org.json.JSONArray) {
+        val names = (0 until deck.length()).joinToString("\n") { deck.getString(it) }
+        getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).edit()
+            .putString(MainActivity.KEY_DECK, names)
+            .putBoolean(DeckBuilderActivity.KEY_DECK_CHANGED, true).apply()
     }
 
     private fun saveForTraining(frame: File, turn: Int, debug: String = "", prefix: String = "snap") {

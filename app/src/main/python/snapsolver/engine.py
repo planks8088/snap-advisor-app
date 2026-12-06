@@ -1451,6 +1451,17 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
                 break
             _run(g, o, model, 0, n)
         options = sorted(options + [o for o in extra if o.n], key=lambda o: -o.score)
+        # When that was quick (a last turn's games are short), look again at every play
+        # before dropping any: 16 games can't tell apart plays a few percent apart, and the
+        # best one could go first. (Moving Nightcrawler to make space for White Tiger's
+        # Tiger was dropped this way.)
+        if time_limit:
+            for o in options:
+                if time.time() - t0 > 0.3 * time_limit:
+                    break
+                if o.n < 48:
+                    _run(g, o, model, o.n, 48)
+            options.sort(key=lambda o: (-o.score, -o.n))
 
         alive = list(options)
         target = max(o.n for o in alive) if alive else n

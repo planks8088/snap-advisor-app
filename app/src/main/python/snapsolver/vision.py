@@ -530,6 +530,7 @@ class Board:
     doubts: list = field(default_factory=list)   # what might be misread, in a few words
     locations: list = field(default_factory=lambda: [None, None, None])
     location_text: list = field(default_factory=lambda: ["", "", ""])
+    unrevealed: list = field(default_factory=lambda: [False, False, False])   # "Will be revealed..."
     my_power: list = field(default_factory=lambda: [None, None, None])
     opp_power: list = field(default_factory=lambda: [None, None, None])
     my_cards: list = field(default_factory=lambda: [[], [], []])
@@ -917,6 +918,7 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
         box = _hand_art_box(cx, cy, sc)
         boxes[x] = box
         nm, d = (None, 999.0)
+        read_power = power if power is not None and pc >= 0.6 else None   # before any fixing
         if names:
             art = scr.crop_img(*box)
             w, h = art.size
@@ -952,7 +954,8 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
                 if power is None or (power != base[1] and ((pc < 0.85 and not (shown_changed and pc >= 0.6))
                                                            or _cut_off(power, base[1]))):
                     power = base[1]
-            cards.append({"name": nm, "cost": cost, "power": power, "match": round(d, 2), "x": x})
+            cards.append({"name": nm, "cost": cost, "power": power, "match": round(d, 2), "x": x,
+                          "read_power": read_power})
         else:
             unknown.append((x, cost if cc >= 0.6 else None, power if pc >= 0.6 else None))
     layout = unknown
@@ -970,6 +973,7 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
     notes = {}       # x -> problem to report if the card's name doesn't settle it
     learnable = set()
     for x, cost, power in layout:
+        read_power, cut_guess = power, False
         cands = [n for n in (deck_list or []) if n not in taken and fits(n, cost, power)]
         if not cands and cost is not None and power is not None:
             # A two-digit Power with its second digit hidden ("14" read as "1"): a deck
@@ -978,11 +982,13 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
                    and _cut_off(power, (deck_stats.get(n) or get_card_stats(n))[1])]
             if cut:
                 cands, power = cut, (deck_stats.get(cut[0]) or get_card_stats(cut[0]))[1]
+                cut_guess = True
         if not cands:
             # Cards that locations and abilities create (Rocks from Subterranea, etc.)
             # (only tokens something in play makes: Pizza Place's slices, a deck card's token)
             cands = [n for n in hand_tokens if fits(n, cost, power)] if cost is not None and power is not None else []
-        shown = f"{'?' if cost is None else cost}/{'?' if power is None else power}"
+        shown_power = read_power if cut_guess else power   # what was read, not the guess
+        shown = f"{'?' if cost is None else cost}/{'?' if shown_power is None else shown_power}"
         if len(cands) == 1:
             nm = cands[0]
             notes[x] = None   # (its art is learned only if the name on the card agrees)
@@ -999,7 +1005,8 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
             cost, power = get_card(nm).cost, get_card(nm).power
         taken.add(nm)
         cards.append({"name": nm, "cost": cost, "power": power, "match": None, "x": x,
-                      "maybe": list(cands) if len(cands) > 1 else None})
+                      "maybe": list(cands) if len(cands) > 1 else None,
+                      "read_power": read_power, "cut": cut_guess})
     cards.sort(key=lambda c: c["x"])
 
     # The name on the card settles cards the reader wasn't sure of, and cards that
@@ -1038,6 +1045,11 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
         guessed = c["x"] in notes   # named from cost and power, not from its art
         if not guessed and (sim < 0.8 or name_similarity(text, c["name"]) >= 0.6):
             continue   # the art said otherwise and the name isn't clear enough to overrule it
+        if guessed and notes[c["x"]] is None and not c.get("cut") and sim < 0.75 \
+                and nm not in (deck_list or []):
+            # Its numbers fit exactly one card in your deck: a loose read of another card's
+            # name ("MSTER" for Mystique, also 3/1) doesn't overrule that.
+            continue
         d = get_card(nm)
         if c["cost"] is not None and c["power"] is not None and c["cost"] != d.cost and c["power"] != d.power:
             # Neither number fits that name: it's a neighbour's name read in between the two
@@ -1053,6 +1065,48 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
         c["sure"] = True
         learnable.add(c["x"])
 
+    # Still unnamed, or named only from its numbers: the phone can run several names in
+    # hand together on one line ("ANTASTLC SHOARWK TIGIS ODIN"), so that line lands on one
+    # card. A word anywhere in the hand's text that names a card with this Cost, and a
+    # Power that fits what was read, names it.
+    if hand_text:
+        from .extra import is_created
+        words = set()
+        for item in hand_text:
+            t = str(item.get("t", "")) if isinstance(item, dict) else ""
+            words.update(w for w in re.split(r"[^A-Za-z']+", t) if len(w) >= 3)
+        for c in cards:
+            weak = (c["x"] in notes and notes[c["x"]]) or (c.get("cut") and not c.get("sure"))
+            if not weak or c["cost"] is None:
+                continue
+            rp = c.get("read_power")
+            names_now = {o["name"] for o in cards if o is not c}
+            best = None
+            for w in words:
+                nm, sim = card_by_name(w, c["cost"], None, deck_list)
+                if nm is None or sim < 0.75 or nm in names_now or nm == c["name"]:
+                    continue
+                if is_created(nm) and nm not in hand_tokens:
+                    continue   # (Monster is 6/10 too: a token only something in play makes)
+                d = get_card(nm)
+                if d.cost != c["cost"] or not (rp is None or d.power == rp or _cut_off(rp, d.power)):
+                    continue
+                if best is None or sim > best[1]:
+                    best = (nm, sim)
+            if best:
+                d = get_card(best[0])
+                c["name"], c["maybe"], c["cut"] = best[0], None, False
+                c["power"] = rp if rp is not None and not _cut_off(rp, d.power) else d.power
+                notes[c["x"]] = None
+                c["sure"] = True
+                learnable.add(c["x"])
+    for c in cards:
+        if c.get("cut") and not c.get("sure") and not notes.get(c["x"]):
+            # Named from your deck by its Cost and the first digit of its Power: said in the
+            # details (not a doubt), and counted as a correction if the advice is to retreat.
+            notes[c["x"]] = (f"a {c['cost']}/{c.get('read_power')} card in hand was named "
+                             f"{c['name']} from your deck (its Power looked cut off)")
+        c["note"] = notes.get(c["x"])
     for c in cards:
         if c.get("match") is not None and c["match"] <= 0.45 and not notes.get(c["x"]):
             c["sure"] = True   # its picture matched one already learned, closely
@@ -1193,25 +1247,28 @@ def _fix_lane_totals(b):
                 continue
             known = sum(powers)
             st, sk = str(total), str(known)
-            if known > total and len(sk) > len(st) and (sk.startswith(st) or sk.endswith(st)):
-                # ...unless one card picked up a stray digit instead ("6" read as "26"):
-                # dropping it makes the cards add up exactly, and that number is unlikely
-                # for that card. Then the total was right and the card is fixed.
-                stray = None
+            # One card picked up a stray digit ("6" read as "26", Hawkeye's "1" as "15"):
+            # dropping it makes the cards add up exactly, and that number is unlikely for
+            # that card. Then the total was right and the card is fixed. This comes before
+            # deciding the total lost a digit: both explain cards adding up to more than the
+            # total, but only this one makes them add up exactly.
+            stray = None
+            if known > total:
                 for k, p in enumerate(powers):
                     if p >= 10 and _unlikely_power(b, side, i, k, p):
                         for alt in (p % 10, p // 10):
                             if known - p + alt == total:
                                 stray = (k, p, alt)
                                 break
-                if stray:
-                    k, p, alt = stray
-                    if side == "me":
-                        b.my_cards[i][k]["power"] = alt
-                    else:
-                        b.opp_cards[i][k] = alt
-                    b.problems.append(f"a {alt} at location {i + 1} was read as {p}; worked it out from the total")
-                    continue
+            if stray:
+                k, p, alt = stray
+                if side == "me":
+                    b.my_cards[i][k]["power"] = alt
+                else:
+                    b.opp_cards[i][k] = alt
+                b.problems.append(f"a {alt} at location {i + 1} was read as {p}; worked it out from the total")
+                continue
+            if known > total and len(sk) > len(st) and (sk.startswith(st) or sk.endswith(st)):
                 if side == "me":
                     b.my_power[i] = known
                 else:
@@ -1485,6 +1542,7 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
                         break
             if name and "reveal" in name.lower():
                 name = None
+            b.unrevealed[i] = name is None and "reveal" in " ".join((raw, near_name, effect)).lower()
             b.locations[i] = name
             from .locations import get_location
             b.location_text[i] = get_location(name).text if name else ""
@@ -1497,12 +1555,16 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
                 name = match_location(raw)
                 if name and "reveal" in name.lower():
                     name = None
+                if name is None and "reveal" in raw.lower():
+                    name = ""   # still to be revealed (kept apart from an unread name)
                 if read_location_text and name and not is_known(name):
                     tx0, tx1, ty0, ty1 = LOC_TEXT[i]
                     text = _tesseract(_white_text(scr.crop(tx0, ty0, tx1, ty1)), psm=6) or ""
             ocr_cache[key] = (name, text)
         if location_names is None:
             b.locations[i], b.location_text[i] = ocr_cache[key]
+            if b.locations[i] == "":
+                b.locations[i], b.unrevealed[i] = None, True
 
         for bx, by, power in find_lane_cards(scr, MY_SLOTS[i], LANE_ME[i]):
             art = scr.crop_img(*board_art_box(bx, by))
