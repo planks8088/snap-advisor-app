@@ -96,22 +96,20 @@ def doubts_from(b) -> list:
 
 def strip_reading_panel(img: Image.Image) -> Image.Image:
     """Screenshots the app saves have what it read printed in a white panel below the
-    game: cut it off (the game picture keeps the phone's own shape above it)."""
+    game: cut it off. The panel's rows are white with dark text, so their middle value is
+    white; the game's rows are dark. The game ends after its last dark row."""
     w, h = img.size
-    a = np.asarray(img.convert("L").resize((max(1, w // 8), max(1, h // 8))))
-    rows = a.mean(axis=1)
-    if rows[-1] < 225:
+    g = np.asarray(img.convert("L"))
+    med = np.median(g[:, ::4], axis=1)
+    if med[-1] < 230:
         return img
-    k = len(rows) - 1
-    while k > 0 and rows[k - 1] >= 200:   # climb the white panel
-        k -= 1
-    cut = k * 8
+    dark = np.nonzero(med < 200)[0]
+    if not len(dark):
+        return img
+    cut = int(dark[-1]) + 1
     if cut < h * 0.6 or h - cut < 40:
         return img
-    # the panel starts where the dark game picture ends
-    sub = np.asarray(img.convert("L").crop((0, max(0, cut - 16), w, min(h, cut + 16)))).mean(axis=1)
-    edge = max(0, cut - 16) + int(np.argmax(sub >= 200)) if (sub >= 200).any() else cut
-    return img.crop((0, 0, w, edge))
+    return img.crop((0, 0, w, cut))
 
 
 class Screen:
@@ -412,16 +410,78 @@ def _white_text(c: np.ndarray, scale=2) -> Image.Image:
     return ImageOps.invert(img)
 
 
-def match_location(raw: str):
-    """Snap OCR text to a known location name, else return the cleaned text."""
-    raw = raw.replace("’", "'").replace("‘", "'")
+def _location_board_text(board_text, i):
+    """(name line, effect text) the phone read on location i's card, from the board text."""
+    if not board_text:
+        return "", ""
+    cx = LOC_NAME[i][0] / 2 + LOC_NAME[i][1] / 2
+    name, effect = "", []
+    for it in board_text:
+        try:
+            tx, ty, t = float(it.get("x")), float(it.get("y")), str(it.get("t", ""))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if abs(tx - cx) > 140:
+            continue
+        if 975 <= ty <= 1035:
+            name = t
+        elif 1080 <= ty <= 1200:
+            effect.append((ty, t))
+    return name, " ".join(t for _, t in sorted(effect))
+
+
+def _plain(t: str, signs=False) -> str:
+    """Lower case letters and digits only, accents dropped ("NegetiVeŽoné" -> "negetivezone").
+    signs: keep + and - (an effect's "+1 Power" and "-1 Power" differ)."""
+    import unicodedata
+    t = unicodedata.normalize("NFKD", t or "")
+    return "".join(ch for ch in t.lower() if ch.isascii() and (ch.isalnum() or (signs and ch in "+-")))
+
+
+_LOC_INDEX = None
+
+
+def _location_index():
+    """[(plain name, plain name without 'the', name, plain effect text, modelled)]"""
+    global _LOC_INDEX
+    if _LOC_INDEX is None:
+        from .locations import all_names, get_location, is_known
+        idx = []
+        for n in all_names():
+            ld = get_location(n)
+            p = _plain(n)
+            idx.append((p, p[3:] if p.startswith("the") else p, n, _plain(ld.text or "", True), is_known(n)))
+        _LOC_INDEX = idx
+    return _LOC_INDEX
+
+
+def match_location(raw: str, text: str = ""):
+    """Snap OCR text to a location name; a location whose effect is modelled wins a near
+    tie (the database can hold the same place twice, as 'The X' and 'X'). `text`: the
+    effect text read under the name, which can identify a location whose name was misread.
+    Returns the cleaned text when nothing is close."""
+    raw = (raw or "").replace("’", "'").replace("‘", "'")
     clean = "".join(ch for ch in raw if ch.isalnum() or ch in " '-").strip(" -'")
-    if len(clean.replace(" ", "")) < 4:
+    p = _plain(raw)
+    t = _plain(text, True)
+    if len(p) < 4 and len(t) < 8:
         return None  # an unrevealed location, or noise
-    from .locations import all_names
-    keys = {n.lower(): n for n in all_names()}
-    hit = difflib.get_close_matches(clean.lower(), list(keys), n=1, cutoff=0.75)
-    return keys[hit[0]] if hit else clean
+    if "reveal" in p or "reveal" in t:
+        return None
+    best = (0.0, None)
+    for pn, pn_short, name, ptext, known in _location_index():
+        sim = 0.0
+        if len(p) >= 4:
+            sim = max(difflib.SequenceMatcher(None, p, pn).ratio(),
+                      difflib.SequenceMatcher(None, p, pn_short).ratio())
+        if len(t) >= 8 and ptext:
+            sim = max(sim, difflib.SequenceMatcher(None, t, ptext).ratio() - 0.05)
+        sim += 0.04 if known else 0.0
+        if sim > best[0]:
+            best = (sim, name)
+    if best[0] >= 0.72:
+        return best[1]
+    return clean or None
 
 
 # ---------------------------------------------------------------------------
@@ -747,32 +807,33 @@ def _card_at(scr, cx, cy, sc):
 
 
 def _find_hand_layout(scr, hint=None):
-    """The hand size whose card spots all hold a card with clear numbers: the largest
-    such size (a smaller hand's spots don't line up with a bigger hand's cards).
-    hint: a size to try first (the number of names the phone read in the hand).
-    Returns (slots, readings) or ([], [])."""
-    sizes = list(range(7, 0, -1))
-    if hint and 1 <= hint <= 7:
-        sizes.remove(hint)
-        sizes.insert(0, hint)
-    for n in sizes:
+    """The hand size whose card spots best line up with clear numbers. Every size from
+    1 to 7 is tried; the one with the most clearly read cost and power badges wins, as
+    long as every spot holds a card and at least half its numbers are clear. (A smaller
+    hand's spots can sit on some of a bigger hand's cards, but then fewer numbers are
+    read, so the bigger, right size still wins.) Returns (slots, readings) or ([], [])."""
+    best = None
+    for n in range(7, 0, -1):
         slots = hand_layout(n)
         if not all(_card_at(scr, cx, cy, sc) for cx, cy, _, _, sc in slots):
             continue
-        reads, ok, both = [], True, 0
+        reads, clear, empty = [], 0, 0
         for cx, cy, px, py, sc in slots:
             cost = _read_hand_badge(scr, "cost", cx, cy, sc)
             power = _read_hand_badge(scr, "power", px, py, sc)
-            clear_c, clear_p = cost[0] is not None and cost[1] >= 0.6, power[0] is not None and power[1] >= 0.6
-            if not (clear_c or clear_p):
-                ok = False
-                break
-            both += clear_c and clear_p
+            c = (cost[0] is not None and cost[1] >= 0.6) + (power[0] is not None and power[1] >= 0.6)
+            clear += c
+            empty += c == 0
             reads.append((cost, power))
-        # both numbers clear on all but one card: the spots really are on the cards
-        if ok and both >= n - 1:
-            return slots, reads
-    return [], []
+            if empty > max(1, n // 3):
+                break   # too many spots with nothing readable: not this size
+        if len(reads) < n or clear < n:
+            continue
+        if best is None or clear > best[0]:
+            best = (clear, slots, reads)
+    if best is None:
+        return [], []
+    return best[1], best[2]
 
 
 def _hand_tokens(deck_list, location_names):
@@ -790,7 +851,13 @@ def _hand_tokens(deck_list, location_names):
     return [t for t in TOKENS if t.lower() in blob]
 
 
-def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand_text=None, locations=None):
+def hand_name_box(cx, cy, sc):
+    """Where a hand card's name is printed (under its art), in layout pixels."""
+    return (cx - 15 * sc, cy + 170 * sc, cx + 190 * sc, cy + 300 * sc)
+
+
+def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand_text=None, locations=None,
+              ocr=None):
     """Find the cards in hand.
 
     The hand's size is found from where cards and their cost and power badges are
@@ -889,6 +956,22 @@ def read_hand(scr: Screen, allowed, deck_stats, deck_list=None, learn=True, hand
     # aren't in your deck list: every card in the game can be recognised this way.
     width = HAND_COST_TO_POWER * (slots[0][4] if slots else 1.0)
     texts = _text_for_cards(hand_text, [c["x"] for c in cards], width) if hand_text else {}
+    if ocr is not None:
+        # The phone reads all the names in hand as one line, run together. Read the name
+        # of each card that isn't surely recognised on its own, from just that card.
+        by_x = {int(round(sl[0])): sl for sl in slots}
+        for c in cards:
+            sure = c.get("match") is not None and c["x"] not in notes and not c.get("maybe")
+            sl = by_x.get(c["x"])
+            if sure or sl is None:
+                continue
+            try:
+                t = str(ocr(*hand_name_box(sl[0], sl[1], sl[4])) or "").replace("\n", " ").strip()
+            except Exception:
+                t = ""
+            if t:
+                texts[c["x"]] = t
+                c["read"] = t   # shown in the saved screenshot's panel
     for c in cards:
         text = texts.get(c["x"], "")
         if not text:
@@ -960,6 +1043,8 @@ def _name_board_cards(b, board_text, opp_pos, deck_list):
             c = b.my_cards[i][k]
             nm, sim = card_by_name(text, None, c["power"], deck_list)
             fits_now = not c["name"].startswith("Unknown") and name_similarity(text, c["name"]) >= 0.6
+            if nm and deck_list and not _could_be_mine(nm, deck_list, b.locations):
+                nm = None   # your cards come from your deck (or were made by something in play)
             if nm and nm != c["name"] and not fits_now and (c["name"].startswith("Unknown") or sim >= 0.8):
                 c["name"] = nm
                 b.problems = [p for p in b.problems
@@ -971,6 +1056,34 @@ def _name_board_cards(b, board_text, opp_pos, deck_list):
 
 
 _LOOKALIKE = {frozenset(p) for p in ("89", "68", "38", "56", "08", "06", "17", "39", "69", "58")}
+
+
+def _could_be_mine(name, deck_list, locations):
+    from .extra import is_created
+    if name in deck_list or name in TOKENS or is_created(name):
+        return True
+    from .session import _creatable
+    return name in _creatable(deck_list, locations)
+
+
+def _fix_lane_totals(b):
+    """A location total whose first or last digit went missing ("22" read as "2"): when
+    every card on that side was read and they add up to a number that starts or ends
+    with what was read, the cards are right and the total was cut short."""
+    for i in range(3):
+        for side in ("me", "opp"):
+            total = b.my_power[i] if side == "me" else b.opp_power[i]
+            powers = [c["power"] for c in b.my_cards[i]] if side == "me" else list(b.opp_cards[i])
+            if total is None or not powers or any(p is None for p in powers):
+                continue
+            known = sum(powers)
+            st, sk = str(total), str(known)
+            if known > total and len(sk) > len(st) and (sk.startswith(st) or sk.endswith(st)):
+                if side == "me":
+                    b.my_power[i] = known
+                else:
+                    b.opp_power[i] = known
+                b.problems.append(f"location {i + 1}'s total {known} was read as {total}; used its cards' sum")
 
 
 def _lookalike(read, real):
@@ -1063,6 +1176,12 @@ def _reconcile_lanes(b):
                 elif rest == 10 and len(zeros) == 1:
                     powers[zeros[0]] = 10
                     b.problems.append(f"a 10 at location {i + 1} was read as 0; worked it out from the total")
+                elif (short := rest - _lane_bonus(b, i, side, powers)) > 0 and \
+                        len([k for k, p in enumerate(powers) if p is not None and _lookalike(p, p + short)]) == 1:
+                    # one number with a look-alike digit ("9" read as "3") makes it add up
+                    k = next(k for k, p in enumerate(powers) if p is not None and _lookalike(p, p + short))
+                    powers[k] += short
+                    b.problems.append(f"a card's Power at location {i + 1} didn't add up; worked it out from the total")
                 elif rest - _lane_bonus(b, i, side, powers) >= 5 and len(powers) < 4:
                     powers.append(rest)
                     who = "your" if side == "me" else "their"
@@ -1117,7 +1236,7 @@ def _check_card_powers(b, deck_stats):
 
 def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=None,
                read_location_text=True, deck_list=None, learn=True, location_names=None,
-               button_text=None, hand_text=None, board_text=None) -> Board:
+               button_text=None, hand_text=None, board_text=None, ocr=None) -> Board:
     """Read everything on screen. Pass the same ocr_cache dict between calls to
     skip re-reading location names that haven't changed. location_names: text
     already read from the three name bands by another OCR (the Android app uses
@@ -1175,7 +1294,17 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
         key = (i, _band_key(band))
         if location_names is not None:
             raw = (location_names[i] or "").strip()
+            # The phone also reads the board's text: the name again, and the effect below it
+            # (a second chance when the name itself is misread: "Xandar" as "Jepuex").
+            near_name, effect = _location_board_text(board_text, i)
             name = match_location(raw) if raw else None
+            from .locations import is_known as _known
+            if not (name and _known(name)):
+                for alt in (near_name, ""):
+                    alt_name = match_location(alt, effect) if (alt or effect) else None
+                    if alt_name and _known(alt_name):
+                        name = alt_name
+                        break
             if name and "reveal" in name.lower():
                 name = None
             b.locations[i] = name
@@ -1218,10 +1347,11 @@ def read_board(img: Image.Image, allowed_cards=None, deck_stats=None, ocr_cache=
 
     if board_text:
         _name_board_cards(b, board_text, opp_pos, deck_list)
+    _fix_lane_totals(b)
     _check_card_powers(b, deck_stats)
     _reconcile_lanes(b)
     b.hand, probs = read_hand(scr, allowed_cards, deck_stats, deck_list, learn, hand_text=hand_text,
-                              locations=b.locations)
+                              locations=b.locations, ocr=ocr)
     b.problems += probs
     b.doubts = doubts_from(b)
     return b

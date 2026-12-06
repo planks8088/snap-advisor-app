@@ -34,8 +34,10 @@ def start(files_dir, deck_json):
     return "\n".join(status)
 
 
-def analyze(jpeg_path, names_json, stable=False, progress=None):
-    """progress: optional object with report(str), told when a new turn's advice starts."""
+def analyze(jpeg_path, names_json, stable=False, progress=None, reader=None):
+    """progress: optional object with report(str), told when a new turn's advice starts.
+    reader: optional object with read(x0, y0, x1, y1) -> the text in that part of the
+    frame (the phone's text reader), used for one card's name at a time."""
     try:
         _state["session"].on_think = (lambda t: progress.report(t)) if progress is not None else None
         from PIL import Image
@@ -51,9 +53,13 @@ def analyze(jpeg_path, names_json, stable=False, progress=None):
             board_text = names[5] if isinstance(names[5], list) else None
         if names and len(names) > 3:   # 4th entry: the End Turn button's text
             button, names = names[3], names[:3]
+        ocr = None
+        if reader is not None:
+            def ocr(x0, y0, x1, y1):
+                return str(reader.read(float(x0), float(y0), float(x1), float(y1)) or "")
         board = read_board(img, deck_stats=_state["stats"], deck_list=_state["deck"],
                            location_names=names, button_text=button, hand_text=hand_text,
-                           board_text=board_text)
+                           board_text=board_text, ocr=ocr)
         state, adv = _state["session"].feed(board, assume_stable=bool(stable))
         out = {"state": state, "turn": board.turn, "phase": board.phase}
         out["debug"] = _debug_text(board, adv, button, names, hand_text, board_text)
@@ -105,6 +111,9 @@ def _debug_text(board, adv, button, names, hand_text, board_text):
     parts.append(board.summary())
     parts.append(f"Text read: button {button!r} · locations {list(names or [])!r}")
     parts.append("Hand names: " + (", ".join(lines(hand_text)) or "none"))
+    single = [f"{h['name']}<-'{h['read']}'" for h in board.hand if h.get("read")]
+    if single:
+        parts.append("Card names read one by one: " + ", ".join(single))
     parts.append("Board names: " + (", ".join(lines(board_text)) or "none"))
     return "\n".join(parts)
 

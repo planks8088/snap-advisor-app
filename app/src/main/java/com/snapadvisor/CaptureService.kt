@@ -211,10 +211,17 @@ class CaptureService : Service() {
                 analysedAt = now
                 FileOutputStream(frameFile).use { frame.compress(Bitmap.CompressFormat.JPEG, 92, it) }
                 val names = readLocationNames(frame)
-                frame.recycle()
-                val out = JSONObject(bridge.callAttr("analyze", frameFile.absolutePath, names, true, thinking).toString())
+                // The advisor can ask for the text in any part of this frame (one card's name).
+                val reader = FrameText(frame)
+                val out = try {
+                    JSONObject(bridge.callAttr("analyze", frameFile.absolutePath, names, true, thinking, reader).toString())
+                } finally {
+                    frame.recycle()
+                }
                 val state = out.optString("state")
-                lookAgain = state == "error" || (state == "waiting" && out.optString("phase") == "not_my_turn")
+                // Look again soon when it isn't your turn yet, or a frame couldn't be read well
+                // (a hand that couldn't be made out: no advice from a half-read hand).
+                lookAgain = state == "error" || (state == "waiting" && out.optString("phase") in setOf("not_my_turn", "retry"))
                 when (state) {
                     "advice" -> {
                         overlay?.setAdvice(out.optString("short"), out.optString("long"))
@@ -397,6 +404,34 @@ class CaptureService : Service() {
         }
         band.recycle()
         return out
+    }
+
+    /**
+     * Reads the text in one part of a frame for the Python side, which gives the part in
+     * its 1080-wide layout units (for example, the name printed on one card in hand).
+     */
+    inner class FrameText(private val frame: Bitmap) : TextReader {
+        private val s = frame.width / 1080f
+        private val dy = (frame.height / s - 2316f) / 2f
+
+        override fun read(x0: Double, y0: Double, x1: Double, y1: Double): String {
+            if (frame.isRecycled) return ""
+            val l = (x0 * s).toInt().coerceIn(0, frame.width - 1)
+            val r = (x1 * s).toInt().coerceIn(l + 1, frame.width)
+            val t = ((y0 + dy) * s).toInt().coerceIn(0, frame.height - 1)
+            val b = ((y1 + dy) * s).toInt().coerceIn(t + 1, frame.height)
+            val part = Bitmap.createBitmap(frame, l, t, r - l, b - t)
+            // Small text reads better a little bigger.
+            val big = if (part.height < 120) Bitmap.createScaledBitmap(part, part.width * 2, part.height * 2, true) else part
+            val text = try {
+                Tasks.await(recognizer.process(InputImage.fromBitmap(big, 0)), 4, TimeUnit.SECONDS).text.replace("\n", " ")
+            } catch (e: Throwable) {
+                ""
+            }
+            if (big !== part) big.recycle()
+            part.recycle()
+            return text
+        }
     }
 
     /** Text on the End Turn button: "End Turn 5/6", "End Turn Final Turn", ... */

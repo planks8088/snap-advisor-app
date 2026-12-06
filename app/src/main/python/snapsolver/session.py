@@ -108,6 +108,18 @@ def _last_turn(board):
     return max([6] + [get_location(n).last_turn or 6 for n in board.locations if n])
 
 
+def _creatable(deck, locations):
+    """Cards that a location in play or a card in your deck can give you (Orchis Forge's
+    Sentinels, Vibranium Mines' Vibranium...): having one doesn't mean the deck list is wrong."""
+    from .cards import get_card, CARDS
+    from .locations import get_location
+    blob = " ".join([get_location(n).text or "" for n in locations or [] if n] +
+                    [get_card(n).text or "" for n in deck or []]).lower()
+    if not blob:
+        return set()
+    return {n for n in CARDS if len(n) > 3 and n.lower() in blob}
+
+
 def _lasting(name):
     """Does this card's ability still matter once it's on the board (Ongoing, end of
     turn, Activate, moving...)? Unknown cards: assume not (only their Power is known)."""
@@ -138,6 +150,7 @@ class Session:
         self.played_turn = {}
         self.prev_turn_cards = None
         self.prev_hand = None    # your hand at the last advice (card names)
+        self.retries = {}        # (turn, what) -> times looked again for a clearer reading
         self.prev_board = None   # your cards at the last advice: [[(name, power)] per location]
         self.seen = set()        # your cards seen this match
         self.seen_board = {}     # card -> readings it was seen among your played cards
@@ -265,10 +278,11 @@ class Session:
         from .extra import is_created
         deck = {base_name(n) for n in self.deck}
         seen = [h["name"] for h in board.hand] + [c["name"] for lane in board.my_cards for c in lane]
+        made = _creatable(self.deck, board.locations)
         out = []
         for n in seen:
             b = base_name(n)
-            if b.startswith("Unknown") or b in deck or b in out or is_created(b):
+            if b.startswith("Unknown") or b in deck or b in out or is_created(b) or b in made:
                 continue
             out.append(b)
         return out
@@ -310,6 +324,14 @@ class Session:
         self._fix_turn_and_energy(board)
         if board.turn == self.advised_turn and not self._grew(board):
             return "waiting", None
+        hand_unread = any("couldn't make out the cards in hand" in p for p in board.problems)
+        if hand_unread:
+            # Advice without your hand would be wrong ("Pass"): look again a few times first.
+            key = (board.turn, "hand")
+            self.retries[key] = self.retries.get(key, 0) + 1
+            if self.retries[key] <= 3:
+                board.phase = "retry"
+                return "waiting", None
 
         self._name_from_hand(board)
 
@@ -374,6 +396,14 @@ class Session:
         unknown = lambda c: c["name"].startswith("Unknown") and not c.get("hidden")
         resolved = Counter()
         settled = set()   # (location, position) of unrecognised cards that needn't be doubted
+        if prev is None and board.turn == 1:
+            # Nothing of yours can have been played before turn 1: anything there now was
+            # put there by a location (a Rock, ...).
+            for i, lane in enumerate(board.my_cards):
+                for k, c in enumerate(lane):
+                    if unknown(c):
+                        resolved[i] += 1
+                        settled.add((i, k))
         if prev is not None:
             todo = []
             # 1. Same place, same Power: the same card as last time (named or not).
@@ -396,7 +426,8 @@ class Session:
             gone = [(n, p) for lane in prev for n, p, _ in lane
                     if not n.startswith("Unknown") and now[n] < before[n]]
             # 3. Cards that left your hand, less those recognised as newly played.
-            left = (self.prev_hand - hand_now) if self.prev_hand is not None else Counter()
+            hand_ok = not any("couldn't make out the cards in hand" in p for p in board.problems)
+            left = (self.prev_hand - hand_now) if self.prev_hand is not None and hand_ok else Counter()
             left = left - Counter({n: max(0, now[n] - before[n]) for n in now})
             # Clear matches first (moved with the same Power, or played with its own Power),
             # then whatever is left over.
@@ -439,7 +470,8 @@ class Session:
                     continue
                 kept.append(p)
             board.problems = kept
-        self.prev_hand = hand_now
+        if not any("couldn't make out the cards in hand" in p for p in board.problems):
+            self.prev_hand = hand_now
         self.prev_maybe = {base_name(h["name"]): h["maybe"] for h in board.hand if h.get("maybe")}
         self.prev_board = [[(c["name"], c["power"], (i, k) in settled or not unknown(c))
                             for k, c in enumerate(lane)] for i, lane in enumerate(board.my_cards)]
@@ -452,7 +484,7 @@ class Session:
         if not_in_deck:
             out.append("deck list out of date (" + ", ".join(not_in_deck[:3]) + ")")
         for n in adv.notes:
-            m = re.match(r"(?:Left|Middle|Right) location '(.+?)'", n)
+            m = re.match(r"(?:Left|Middle|Right) location '(.+?)' (?:\(|isn't)", n)
             if m and ("isn't modelled" in n or "isn't one I know" in n):
                 out.append(f"{m.group(1)} not modelled")
             m = re.match(r"(.+?)'s ability isn't modelled", n)

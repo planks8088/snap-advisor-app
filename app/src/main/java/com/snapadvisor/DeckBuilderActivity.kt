@@ -23,6 +23,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Called from Python while the optimiser runs. */
+/** Text in one part of the screen frame being analysed (1080-wide layout units). */
+interface TextReader {
+    fun read(x0: Double, y0: Double, x1: Double, y1: Double): String
+}
+
 interface ProgressListener {
     fun report(text: String)
 }
