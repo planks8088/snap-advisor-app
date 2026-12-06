@@ -257,7 +257,7 @@ loc("Fisk Tower", on_move_here=lambda g, li, i: setattr(i, "buff", i.buff - 4))
 loc("K'un-Lun", on_move_here=lambda g, li, i: setattr(i, "buff", i.buff + 2))
 loc("Panoptichron", "only your created cards get the bonus",
     card_bonus=lambda g, li, i: 2 if i.created or _is_created(i.name) else 0)
-loc("Washington D.C.", "only your cards get the bonus (their abilities are unknown)",
+loc("Washington D.C.", "Cards here with no abilities have +3 Power",
     card_bonus=lambda g, li, i: 3 if not (i.d.text or "").strip() else 0)
 loc("Smithsonian Museum", card_bonus=lambda g, li, i: sum(1 for c in mine(g, li) if "Ongoing" in (c.d.text or "")))
 loc("Hospice", "only your own cards' changes are doubled", card_bonus=lambda g, li, i: i.buff)
@@ -614,7 +614,7 @@ def _merge_all(g, li):
         ln.opp_cards = [sum(ln.opp_cards)]
 
 
-loc("Klyntar", end_of_turn=after_turn(4, _merge_all))
+loc("Klyntar", "After turn 4, merge allies here into a Symbiote", end_of_turn=after_turn(4, _merge_all))
 
 
 def _our_lady(g, li):
@@ -838,3 +838,17 @@ loc("World Forge", "the new locations are unknown, so it's treated as blank")
 loc("The Seventh Cosmos", "the new locations are unknown, so it's treated as blank")
 # One draw becomes a copy of the last card you drew; Power and plays are untouched.
 loc("Time Theater", NO_EFFECT)
+
+
+# Additional / clarified locations
+loc("Xandar", "Cards here have +1 Power", card_bonus=lambda g, li, i: 1)
+loc("Necrosha", "Cards here have -2 Power", card_bonus=lambda g, li, i: -2)
+loc("Mindscape", "At the start of turn 6, swap hands", end_of_turn=_mindscape)
+loc("Klyntar", "After turn 4, merge allies here into a Symbiote", end_of_turn=after_turn(4, _merge_all))
+loc("Washington D.C.", "Cards here with no abilities have +3 Power",
+    card_bonus=lambda g, li, i: 3 if not (i.d.text or "").strip() else 0)
+# (its Chimichanga is already in your hand when the board is read: nothing left to do)
+loc("Taco Truck", NO_EFFECT)
+loc("Cloning Vats", "After you play a card here, add a copy to your hand", on_play=lambda g, li, i: E.add_to_hand(g, base_name(i.name)))
+loc("Stark Island", "End of Turn: Give a card in each hand -1 Cost", end_of_turn=_stark_island)
+loc("Ta Lo", "End of Turn: +1 Power to a character in each hand", end_of_turn=_ta_lo)

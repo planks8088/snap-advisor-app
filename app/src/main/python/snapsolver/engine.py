@@ -1413,8 +1413,38 @@ def advise(g, model=None, quick=60, deep=400, keep=6, prefilter=40, time_limit=N
                 gc = g.copy()
                 play_turn(gc, p, None, None)
                 base = static_score(gc, spread)
-                # Early bonuses for strong location setups
+                # Strong Ongoing synergy bonuses (Spectrum / Blue Marvel / Iron Man / Ka-Zar / Ultron)
                 bonus = 0.0
+                hand_names = [h if isinstance(h, str) else h.name for h in g.hand]
+                ongoing_cards = []
+                for ln in gc.lanes:
+                    for c in ln.mine:
+                        if get_card(c.name).has_ongoing and not c.silenced:
+                            ongoing_cards.append(c.name)
+                ongoing_on_board = len(ongoing_cards)
+                has_ironman = any("Iron Man" in c.name for c in [x for ln in gc.lanes for x in ln.mine])
+                has_bluemarvel = any("Blue Marvel" in c.name for c in [x for ln in gc.lanes for x in ln.mine])
+                has_kazar = any("Ka-Zar" in c.name for c in [x for ln in gc.lanes for x in ln.mine])
+
+                # Spectrum payoff
+                if "Spectrum" in hand_names and ongoing_on_board >= 3 and g.turn >= 5:
+                    bonus += 0.35 + 0.06 * min(ongoing_on_board, 8)  # god-tier Spectrum value
+                # Blue Marvel + many bodies
+                if "Blue Marvel" in hand_names and g.turn == 5:
+                    bonus += 0.12
+                if has_bluemarvel and ongoing_on_board >= 4:
+                    bonus += 0.08
+                # Iron Man placement value
+                if "Iron Man" in hand_names:
+                    empty_or_thin = sum(1 for ln in gc.lanes if len(ln.mine) <= 1)
+                    bonus += 0.07 * empty_or_thin
+                # Ka-Zar with 1-drops already out
+                one_drops = sum(1 for ln in gc.lanes for c in ln.mine if get_card(c.name).cost == 1)
+                if has_kazar and one_drops >= 2:
+                    bonus += 0.05
+                # Ultron as finisher
+                if "Ultron" in hand_names and g.turn == 6:
+                    bonus += 0.14
                 if g.turn <= 3:
                     for li, ln in enumerate(gc.lanes):
                         if len(ln.mine) == 1 and ln.ld.card_bonus:
